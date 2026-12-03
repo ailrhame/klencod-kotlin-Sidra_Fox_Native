@@ -252,7 +252,7 @@ fun SidraApp(vm: SidraViewModel) {
                 TopBar(
                     title = currentConversationTitle,
                     palette = palette,
-                    connected = state.aiSettings.apiKeyConfigured,
+                    connected = state.localModelReady,
                     onMenu = { scope.launch { drawerState.open() } },
                     onNewChat = vm::newConversation,
                     onSearch = { showSearch = !showSearch },
@@ -313,7 +313,7 @@ fun SidraApp(vm: SidraViewModel) {
                 }
                 Composer(
                     input = input,
-                    onInput = { vm.saveDraft(state.selectedConversationId, it) },
+                    onInput = { input = it; vm.saveDraft(state.selectedConversationId, it) },
                     selectedImage = selectedImage,
                     onRemoveImage = { selectedImage = null },
                     replyingTo = replyingTo,
@@ -322,9 +322,14 @@ fun SidraApp(vm: SidraViewModel) {
                     canSend = !state.busy && !state.typing && state.streamingReply == null,
                     isGenerating = state.typing || state.streamingReply != null,
                     onSend = { messageText ->
-                        if (vm.sendMessage(messageText, selectedImage, replyingTo?.id)) {
-                            input = ""; selectedImage = null; replyingTo = null
+                        val sent = vm.sendMessage(messageText, selectedImage, replyingTo?.id)
+                        if (sent) {
+                            input = ""
+                            vm.saveDraft(state.selectedConversationId, "")
+                            selectedImage = null
+                            replyingTo = null
                         }
+                        sent
                     },
                     onStop = vm::stopGeneration,
                     onAttach = { imagePicker.launch(arrayOf("image/*")) },
@@ -386,7 +391,6 @@ fun SidraApp(vm: SidraViewModel) {
             onUserBubbleTint = vm::setUserBubbleTint,
             onAssistantBubbleTint = vm::setAssistantBubbleTint,
             onDensity = vm::setDensity,
-            onStreamSpeed = vm::setStreamSpeed,
             onVoiceSpeed = vm::setVoiceSpeed,
             onReduceMotion = vm::setReduceMotion,
             onWallpaper = vm::setWallpaper,
@@ -399,9 +403,8 @@ fun SidraApp(vm: SidraViewModel) {
             onExportText = { exportTextPicker.launch("Sidra-Fox-chat.txt") },
             onExportPdf = { exportPdfPicker.launch("Sidra-Fox-chat.pdf") },
             onGame = vm::startGame,
-            onSaveAi = vm::saveAiSettings,
-            onTestAi = vm::testAiSettings,
-            onClearApiKey = vm::clearAiKey
+            onDownloadLocalModel = vm::downloadLocalQwen,
+            onDeleteLocalModel = vm::deleteLocalQwen
         )
     }
     if (showProjectDialog) {
@@ -449,7 +452,7 @@ private fun TopBar(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(6.dp).clip(CircleShape).background(if (connected) palette.success else palette.warning))
                 Spacer(Modifier.width(5.dp))
-                Text(if (connected) "المساعد السحابي مهيأ" else "الوضع المحلي", color = palette.dim, fontSize = 10.sp)
+                Text(if (connected) "Qwen يعمل على الجهاز" else "قاعدة المعرفة المحلية", color = palette.dim, fontSize = 10.sp)
             }
         }
         IconButton(onClick = onNewChat) { Icon(Icons.Default.AddComment, null, tint = palette.text) }
@@ -881,15 +884,19 @@ private fun Composer(
     palette: SidraPalette,
     canSend: Boolean,
     isGenerating: Boolean,
-    onSend: (String) -> Unit,
+    onSend: (String) -> Boolean,
     onStop: () -> Unit,
     onAttach: () -> Unit,
     onAttachFile: () -> Unit,
     onEmoji: () -> Unit,
     onMic: () -> Unit
 ) {
-    var localInput by rememberSaveable { mutableStateOf(input) }
-    LaunchedEffect(input) { if (input != localInput) localInput = input }
+    val submitCurrent = {
+        if (canSend && (input.isNotBlank() || selectedImage != null)) {
+            val accepted = onSend(input)
+            if (accepted) onInput("")
+        }
+    }
     Column(Modifier.fillMaxWidth().background(palette.panel).padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 8.dp)) {
         if (replyingTo != null) {
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(palette.surface).padding(horizontal = 9.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -915,12 +922,12 @@ private fun Composer(
                 IconButton(onClick = onAttach, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.AddPhotoAlternate, null, tint = palette.dim, modifier = Modifier.size(19.dp)) }
                 IconButton(onClick = onAttachFile, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.AttachFile, null, tint = palette.dim, modifier = Modifier.size(17.dp)) }
                 BasicTextField(
-                    value = localInput, onValueChange = { localInput = it; onInput(it) },
+                    value = input, onValueChange = onInput,
                     modifier = Modifier.weight(1f).heightIn(min = 36.dp, max = 128.dp).padding(horizontal = 4.dp, vertical = 8.dp),
                     textStyle = androidx.compose.ui.text.TextStyle(color = palette.text, fontSize = 14.sp, lineHeight = 20.sp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend && (localInput.isNotBlank() || selectedImage != null)) onSend(localInput) }),
-                    decorationBox = { inner -> Box { if (localInput.isEmpty()) Text("اكتب رسالتك...", color = palette.muted, fontSize = 13.sp); inner() } }
+                    keyboardActions = KeyboardActions(onSend = { submitCurrent() }),
+                    decorationBox = { inner -> Box { if (input.isEmpty()) Text("اكتب رسالتك...", color = palette.muted, fontSize = 13.sp); inner() } }
                 )
                 IconButton(onClick = onEmoji, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.EmojiEmotions, null, tint = palette.dim, modifier = Modifier.size(18.dp)) }
                 IconButton(onClick = onMic, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.Mic, null, tint = palette.dim, modifier = Modifier.size(18.dp)) }
@@ -931,8 +938,8 @@ private fun Composer(
                 }
             } else {
                 FilledIconButton(
-                    onClick = { onSend(localInput) },
-                    enabled = canSend && (localInput.isNotBlank() || selectedImage != null),
+                    onClick = { submitCurrent() },
+                    enabled = canSend && (input.isNotBlank() || selectedImage != null),
                     modifier = Modifier.size(44.dp),
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.primary, disabledContainerColor = palette.surface2)
                 ) { Icon(Icons.Default.Send, null, tint = Color.White) }
@@ -959,7 +966,6 @@ private fun SettingsSheet(
     onUserBubbleTint: (String) -> Unit,
     onAssistantBubbleTint: (String) -> Unit,
     onDensity: (String) -> Unit,
-    onStreamSpeed: (Float) -> Unit,
     onVoiceSpeed: (Float) -> Unit,
     onReduceMotion: (Boolean) -> Unit,
     onWallpaper: (String) -> Unit,
@@ -972,13 +978,9 @@ private fun SettingsSheet(
     onExportText: () -> Unit,
     onExportPdf: () -> Unit,
     onGame: (String) -> Unit,
-    onSaveAi: (String, String, String) -> Unit,
-    onTestAi: (String, String, String) -> Unit,
-    onClearApiKey: () -> Unit
+    onDownloadLocalModel: () -> Unit,
+    onDeleteLocalModel: () -> Unit
 ) {
-    var baseUrl by remember(state.aiSettings.baseUrl) { mutableStateOf(state.aiSettings.baseUrl) }
-    var model by remember(state.aiSettings.model) { mutableStateOf(state.aiSettings.model) }
-    var apiKey by remember { mutableStateOf("") }
     ModalBottomSheet(onDismissRequest = onClose, containerColor = palette.surface, contentColor = palette.text, dragHandle = { BottomSheetDefaults.DragHandle(color = palette.dim) }) {
         LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 17.dp), verticalArrangement = Arrangement.spacedBy(9.dp), contentPadding = PaddingValues(bottom = 32.dp)) {
             item {
@@ -1062,38 +1064,42 @@ private fun SettingsSheet(
             }
             item { SectionTitle("الحركة والصوت", palette) }
             item {
-                Text("سرعة ظهور الرد: ${"%.1f".format(Locale.US, state.settings.streamSpeed)}×", color = palette.dim, fontSize = 12.sp)
-                Slider(value = state.settings.streamSpeed, onValueChange = onStreamSpeed, valueRange = .5f..2f)
+                Text("يظهر الرد كاملاً دفعة واحدة بعد تجهيز الإجابة، مع انتظار لا يقل عن 3 ثوانٍ.", color = palette.dim, fontSize = 11.sp, lineHeight = 16.sp)
                 Text("سرعة القراءة الصوتية: ${"%.1f".format(Locale.US, state.settings.voiceSpeed)}×", color = palette.dim, fontSize = 12.sp)
                 Slider(value = state.settings.voiceSpeed, onValueChange = onVoiceSpeed, valueRange = .7f..1.5f)
                 ToggleSetting("تقليل الحركات والمؤثرات", state.settings.reduceMotion, palette, onReduceMotion)
                 ToggleSetting("عكس جهة الرسائل", state.settings.reverseMessages, palette) { onReverse() }
             }
-            item { SectionTitle("مزود الذكاء الاصطناعي", palette) }
+            item { SectionTitle("ذكاء Qwen المحلي", palette) }
             item {
-                Text("تبحث سدرة أولاً في قاعدة المعرفة المحلية، ثم تستخدم Qwen للأسئلة التي لا تجد لها جواباً. يلزم مفتاح API من مزود الخدمة.", color = palette.dim, fontSize = 11.sp, lineHeight = 17.sp)
-                Text("تنبيه: الحصة المجانية محدودة بالمنطقة والمدة وقد تنتهي؛ فعّل Free Quota Only لدى المزود حتى تتوقف الطلبات عند نفادها ولا تتحول تلقائياً إلى مدفوعة.", color = palette.warning, fontSize = 10.sp, lineHeight = 15.sp)
-                OutlinedButton(onClick = {
-                    baseUrl = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-                    model = "qwen3.8-flash"
-                }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(6.dp)); Text("استخدام إعداد Qwen المقترح")
+                Text("يعمل النموذج داخل الهاتف باستخدام المعالج، ولا يرسل رسائلك إلى API أو خادم محادثة. يحتاج اتصالاً بالإنترنت للتنزيل الأول فقط.", color = palette.dim, fontSize = 11.sp, lineHeight = 17.sp)
+                Text("Qwen3-0.6B · Q4_K_M · حجم التنزيل التقريبي 484 ميغابايت · يحتاج مساحة إضافية للذاكرة أثناء التشغيل.", color = palette.muted, fontSize = 10.sp, lineHeight = 15.sp)
+                if (state.localModelReady) {
+                    Text("النموذج مثبت وجاهز للعمل دون إنترنت.", color = palette.success, fontSize = 12.sp)
+                    OutlinedButton(onClick = onDeleteLocalModel, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Delete, null); Spacer(Modifier.width(6.dp)); Text("حذف نموذج Qwen من الجهاز")
+                    }
+                } else if (state.localModelDownloading) {
+                    Text("جارٍ تنزيل النموذج: ${(state.localModelProgress * 100).toInt()}%", color = palette.primary, fontSize = 12.sp)
+                    LinearProgressIndicator(progress = { state.localModelProgress }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    Button(onClick = onDownloadLocalModel, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Download, null); Spacer(Modifier.width(6.dp)); Text("تنزيل Qwen وتشغيله محلياً")
+                    }
                 }
-                OutlinedTextField(baseUrl, { baseUrl = it }, modifier = Modifier.fillMaxWidth(), label = { Text("عنوان API الأساسي") }, singleLine = true)
-                OutlinedTextField(model, { model = it }, modifier = Modifier.fillMaxWidth(), label = { Text("اسم النموذج") }, singleLine = true)
-                OutlinedTextField(apiKey, { apiKey = it }, modifier = Modifier.fillMaxWidth(), label = { Text(if (state.aiSettings.apiKeyConfigured) "مفتاح API (اتركه فارغاً للإبقاء على الحالي)" else "مفتاح API") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { onSaveAi(baseUrl, model, apiKey); apiKey = "" }, modifier = Modifier.weight(1f)) { Text("حفظ الإعدادات") }
-                    OutlinedButton(onClick = onClearApiKey, enabled = state.aiSettings.apiKeyConfigured) { Text("حذف المفتاح") }
-                }
-                OutlinedButton(onClick = { onTestAi(baseUrl, model, apiKey) }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Wifi, null); Spacer(Modifier.width(6.dp)); Text("اختبار اتصال المزود")
-                }
-                Text(if (state.aiSettings.apiKeyConfigured) "Qwen/المزود مُهيأ · المفتاح محفوظ مشفراً على الجهاز" else "Qwen غير مفعّل بعد · أدخل مفتاح API ثم احفظه", color = if (state.aiSettings.apiKeyConfigured) palette.success else palette.warning, fontSize = 10.sp)
             }
             item { SectionTitle("الذاكرة والملفات", palette) }
             item {
                 Text("عدد أزواج الأسئلة والأجوبة: ${state.stats.knowledgeCount}", color = palette.dim, fontSize = 12.sp)
+                Text(
+                    when {
+                        state.knowledgeImporting -> "جارٍ تجهيز قاعدة المعرفة المضمنة لأول تشغيل…"
+                        state.knowledgeReady && state.stats.knowledgeCount > 0 -> "قاعدة المعرفة جاهزة للاستخدام دون إنترنت."
+                        else -> "تعذر تجهيز القاعدة. راجع رسالة الخطأ ثم أعد تشغيل التطبيق."
+                    },
+                    color = if (state.knowledgeReady) palette.success else palette.warning,
+                    fontSize = 10.sp
+                )
                 Button(onClick = onImport, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.UploadFile, null); Spacer(Modifier.width(6.dp)); Text("استيراد ملف TXT أو PDF") }
                 OutlinedButton(onClick = onClearMemory, modifier = Modifier.fillMaxWidth()) { Text("مسح قاعدة المعرفة المحلية") }
             }

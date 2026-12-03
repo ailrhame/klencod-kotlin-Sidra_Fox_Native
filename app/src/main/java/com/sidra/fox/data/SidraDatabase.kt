@@ -98,6 +98,12 @@ interface SidraDao {
     @Query("SELECT COUNT(*) FROM knowledge_pairs")
     fun observeKnowledgeCount(): Flow<Int>
 
+    @Query("SELECT COUNT(*) FROM knowledge_pairs")
+    suspend fun countKnowledgeNow(): Int
+
+    @Query("SELECT questionKey FROM knowledge_pairs")
+    suspend fun allKnowledgeKeys(): List<String>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertKnowledge(items: List<KnowledgeEntity>): List<Long>
 

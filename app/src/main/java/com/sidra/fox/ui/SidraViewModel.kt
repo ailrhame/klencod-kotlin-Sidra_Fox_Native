@@ -5,12 +5,11 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sidra.fox.SidraApplication
-import com.sidra.fox.data.AiClient
-import com.sidra.fox.data.AiSettings
 import com.sidra.fox.data.ChatMessage
 import com.sidra.fox.data.Conversation
 import com.sidra.fox.data.ConversationEntity
 import com.sidra.fox.data.KnowledgeEntity
+import com.sidra.fox.data.LocalQwenEngine
 import com.sidra.fox.data.ProjectEntity
 import com.sidra.fox.data.SidraProject
 import com.sidra.fox.data.SidraState
@@ -36,12 +35,12 @@ import kotlin.math.max
 class SidraViewModel(app: Application) : AndroidViewModel(app) {
     private val application = app as SidraApplication
     private val repo = application.repository
-    private val aiClient = AiClient(app)
+    private val localQwen = LocalQwenEngine(app)
     private val _state = MutableStateFlow(SidraState())
     val state: StateFlow<SidraState> = _state.asStateFlow()
     private val selectedId = MutableStateFlow("default")
     private var generationJob: Job? = null
-    private var draftJob: Job? = null
+    private val draftUpdates = MutableStateFlow<Pair<String, String>?>(null)
     private var generationInProgress = false
     private var activeGenerationConversationId: String? = null
     private var knowledge: List<KnowledgeEntity> = emptyList()
@@ -52,8 +51,18 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
     private val knowledgeReady = CompletableDeferred<Unit>()
 
     init {
+        _state.update { it.copy(localModelReady = localQwen.isModelReady()) }
+        viewModelScope.launch {
+            draftUpdates.collectLatest { update ->
+                if (update != null) {
+                    delay(1_000)
+                    repo.saveDraft(update.first, update.second)
+                }
+            }
+        }
         viewModelScope.launch {
             runCatching { repo.removeLegacyGamificationData() }
+            runCatching { repo.removeLegacyCloudAiSettings() }
             repo.ensureDefaultConversation()
             repo.conversations.collect { items ->
                 _state.update { it.copy(conversations = items.map(::toConversation)) }
@@ -72,15 +81,20 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch { repo.projects.collect { list -> _state.update { it.copy(projects = list.map { SidraProject(it.id, it.title, it.createdAt) }) } } }
         viewModelScope.launch { repo.settings.collect { settings -> _state.update { it.copy(settings = settings) } } }
-        viewModelScope.launch { repo.aiSettings.collect { config -> _state.update { it.copy(aiSettings = config) } } }
         viewModelScope.launch { repo.stats.collect { stats -> _state.update { it.copy(stats = stats) } } }
         viewModelScope.launch { repo.knowledgeCount.collect { count -> _state.update { it.copy(stats = it.stats.copy(knowledgeCount = count)) } } }
         viewModelScope.launch {
+            _state.update { it.copy(knowledgeImporting = true, knowledgeReady = false) }
             try {
-                runCatching { repo.seedBuiltInKnowledge() }
+                val seededCount = repo.seedBuiltInKnowledge()
                 knowledge = repo.allKnowledge()
                 rebuildKnowledgeIndex()
+                _state.update { it.copy(knowledgeReady = true) }
+                if (seededCount > 0) notify("قاعدة المعرفة جاهزة: $seededCount زوجاً من الأسئلة والأجوبة")
+            } catch (error: Exception) {
+                notify("تعذر تجهيز قاعدة المعرفة: ${error.message ?: "خطأ غير معروف"}")
             } finally {
+                _state.update { it.copy(knowledgeImporting = false) }
                 knowledgeReady.complete(Unit)
             }
         }
@@ -94,8 +108,8 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setSearch(value: String) { _state.update { it.copy(searchQuery = value) } }
     fun saveDraft(conversationId: String, value: String) {
-        draftJob?.cancel()
-        draftJob = viewModelScope.launch { delay(900); repo.saveDraft(conversationId, value) }
+        // A single debounced collector replaces creating/cancelling a coroutine for every keypress.
+        draftUpdates.value = conversationId to value
     }
     fun loadDraft(conversationId: String, onLoaded: (String) -> Unit) {
         viewModelScope.launch { onLoaded(repo.loadDraft(conversationId)) }
@@ -106,7 +120,6 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
     fun selectConversation(id: String) {
         if (id.isBlank()) return
         if (id != selectedId.value) {
-            aiClient.cancelCurrentRequest()
             generationJob?.cancel()
         }
         selectedId.value = id
@@ -115,7 +128,6 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun newConversation(projectId: String? = null) {
         viewModelScope.launch {
-            aiClient.cancelCurrentRequest()
             generationJob?.cancelAndJoin()
             val id = repo.createConversation(projectId)
             selectConversation(id)
@@ -166,7 +178,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
         generationInProgress = true
         val conversationId = selectedId.value
         activeGenerationConversationId = conversationId
-        draftJob?.cancel()
+        draftUpdates.value = null
         generationJob = viewModelScope.launch {
             try {
                 repo.addMessage(conversationId, "user", text, replyToMessageId, attachmentUri?.toString())
@@ -175,7 +187,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(typing = true, busy = true, streamingReply = null) }
                 val startedAt = System.currentTimeMillis()
                 val reply = try {
-                    withTimeoutOrNull(28_000) { buildReply(conversationId, text, attachmentUri) } ?: "تأخر رد مزود الذكاء الاصطناعي. تحقق من الاتصال ومفتاح Qwen ثم أعد المحاولة."
+                    withTimeoutOrNull(60_000) { buildReply(conversationId, text, attachmentUri) } ?: "تأخر إنشاء الرد. أعد المحاولة أو تحقق من جاهزية النموذج المحلي."
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -183,8 +195,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val remaining = 3_000L - (System.currentTimeMillis() - startedAt)
                 if (remaining > 0) delay(remaining)
-                _state.update { it.copy(typing = false, streamingReply = "", busy = false) }
-                revealReply(reply)
+                _state.update { it.copy(typing = false, streamingReply = null, busy = false) }
                 repo.addMessage(conversationId, "bot", reply)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -202,29 +213,10 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
     fun stopGeneration() {
         val conversationId = activeGenerationConversationId ?: selectedId.value
         val partial = _state.value.streamingReply.orEmpty()
-        aiClient.cancelCurrentRequest()
         generationJob?.cancel()
         if (partial.isNotBlank()) viewModelScope.launch { repo.addMessage(conversationId, "bot", partial) }
         _state.update { it.copy(typing = false, busy = false, streamingReply = null) }
         notify("تم إيقاف إنشاء الرد")
-    }
-
-    private suspend fun revealReply(reply: String) {
-        if (reply.isEmpty()) return
-        if (_state.value.settings.reduceMotion) {
-            _state.update { it.copy(streamingReply = reply) }
-            return
-        }
-        val speed = _state.value.settings.streamSpeed.coerceIn(.5f, 2f)
-        val chunks = minOf(70, reply.length).coerceAtLeast(1)
-        val chunkSize = (reply.length + chunks - 1) / chunks
-        var end = 0
-        while (end < reply.length) {
-            end = (end + chunkSize).coerceAtMost(reply.length)
-            if (end < reply.length && end > 0 && Character.isHighSurrogate(reply[end - 1])) end++
-            _state.update { it.copy(streamingReply = reply.substring(0, end)) }
-            delay((32L / speed).toLong().coerceAtLeast(8L))
-        }
     }
 
     private suspend fun buildReply(conversationId: String, input: String, imageUri: Uri?): String {
@@ -245,7 +237,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // Fast local intents must not wait for the first-run import of the 22k+ knowledge records.
+        // Fast local intents must not wait for the first-run import of the 22.9k+ knowledge records.
         when {
             norm in listOf("هلو", "هلا", "مرحبا", "اهلا", "اهلين", "السلام عليكم", "سلام") ->
                 return if (norm == "السلام عليكم" || norm == "سلام") "وعليكم السلام ورحمة الله وبركاته! كيف أساعدك؟"
@@ -260,16 +252,12 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        val ai = repo.aiSettings.first()
         if (imageUri != null) {
-            if (!ai.apiKeyConfigured) return "وصلتني الصورة. فعّل Qwen من الإعدادات وأضف مفتاح API حتى أتمكن من تحليلها."
-            val history = repo.messagesForConversation(conversationId).takeLast(12).map(::toChatMessage)
-            val key = repo.apiKey() ?: throw IllegalStateException("تعذر قراءة مفتاح Qwen المحفوظ. أعد إدخاله من الإعدادات.")
-            return aiClient.complete(ai, key, history, input, imageUri)
+            return "وصلتني الصورة، لكن نموذج Qwen المحلي النصي الحالي لا يحلل الصور. يمكنك إرسال وصف الصورة نصياً."
         }
 
         // Don't hold the chat hostage while the initial bundled knowledge base is imported.
-        val knowledgeLoaded = knowledgeReady.isCompleted || withTimeoutOrNull(1_500) { knowledgeReady.await(); true } == true
+        val knowledgeLoaded = knowledgeReady.isCompleted || withTimeoutOrNull(20_000) { knowledgeReady.await(); true } == true
         if (knowledgeLoaded) {
             if (knowledge.isEmpty()) {
                 knowledge = withContext(Dispatchers.IO) { repo.allKnowledge() }
@@ -278,15 +266,14 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
             bestMatch(input)?.let { return it.answer }
         }
 
-        // Qwen is a fallback only: local quick answers and the built-in Q&A database take priority.
-        if (ai.apiKeyConfigured) {
-            val history = repo.messagesForConversation(conversationId).takeLast(12).map(::toChatMessage)
-            val key = repo.apiKey() ?: throw IllegalStateException("تعذر قراءة مفتاح Qwen المحفوظ. أعد إدخاله من الإعدادات.")
-            return aiClient.complete(ai, key, history, input)
+        // Local Qwen is the only AI fallback. No message is sent to an external API.
+        if (localQwen.isModelReady()) {
+            val historyRows = repo.messagesForConversation(conversationId).takeLast(9)
+            val history = historyRows.dropLast(if (historyRows.lastOrNull()?.sender == "user" && historyRows.lastOrNull()?.text == input) 1 else 0).takeLast(8).map(::toChatMessage)
+            return localQwen.generate(input, history)
         }
-
-        if (!knowledgeLoaded) return "قاعدة المعرفة المحلية ما زالت تُجهّز لأول تشغيل. جرّب سؤالك بعد لحظات، أو فعّل Qwen من الإعدادات للحصول على ردود للأسئلة غير الموجودة في الذاكرة."
-        return "لم أجد إجابة مؤكدة في قاعدة المعرفة. يمكنك تفعيل Qwen من الإعدادات ليجيب عن الأسئلة التي لا تغطيها الذاكرة المحلية."
+        if (!knowledgeLoaded) return "ما زالت قاعدة المعرفة تُجهّز لأول تشغيل. لم أتمكن من إنهاء تجهيزها خلال المهلة؛ أعد إرسال السؤال بعد قليل."
+        return "لم أجد إجابة في قاعدة المعرفة المحلية. نزّل نموذج Qwen المحلي من الإعدادات ليجيب عن الأسئلة غير الموجودة في الذاكرة، وبعد التنزيل سيعمل دون إنترنت."
     }
 
     fun regenerateLastReply() {
@@ -307,7 +294,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
                 if (lastBot != null) repo.deleteMessagesFrom(conversationId, lastBot.id)
                 val started = System.currentTimeMillis()
                 val reply = try {
-                    withTimeoutOrNull(28_000) { buildReply(conversationId, lastUser.text, lastUser.attachmentUri?.let(Uri::parse)) } ?: "تأخر رد مزود الذكاء الاصطناعي. تحقق من الاتصال ومفتاح Qwen ثم أعد المحاولة."
+                    withTimeoutOrNull(60_000) { buildReply(conversationId, lastUser.text, lastUser.attachmentUri?.let(Uri::parse)) } ?: "تأخر إنشاء الرد. أعد المحاولة أو تحقق من جاهزية النموذج المحلي."
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -315,8 +302,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val remaining = 3_000L - (System.currentTimeMillis() - started)
                 if (remaining > 0) delay(remaining)
-                _state.update { it.copy(typing = false, streamingReply = "", busy = false) }
-                revealReply(reply)
+                _state.update { it.copy(typing = false, streamingReply = null, busy = false) }
                 repo.addMessage(conversationId, "bot", reply)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -382,7 +368,6 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
     fun editAndRemoveFollowing(message: ChatMessage) { viewModelScope.launch { repo.deleteMessagesFrom(message.conversationId, message.id); notify("تم تحميل الرسالة للتعديل") } }
     fun clearChat() {
         viewModelScope.launch {
-            aiClient.cancelCurrentRequest()
             generationJob?.cancelAndJoin()
             generationInProgress = false
             activeGenerationConversationId = null
@@ -433,30 +418,29 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
     fun setWallpaper(value: String) = updateSettings { it.copy(wallpaper = value) }
     fun reverseMessages() = updateSettings { it.copy(reverseMessages = !it.reverseMessages) }
 
-    fun saveAiSettings(baseUrl: String, model: String, apiKey: String) {
+    fun downloadLocalQwen() {
+        if (_state.value.localModelDownloading || localQwen.isModelReady()) return
         viewModelScope.launch {
-            runCatching { repo.updateAiSettings(baseUrl, model, apiKey.takeIf { it.isNotBlank() }) }
-                .onSuccess { notify("تم حفظ إعدادات مزود الذكاء الاصطناعي") }
-                .onFailure { notify(it.message ?: "تعذر حفظ الإعدادات") }
-        }
-    }
-    fun testAiSettings(baseUrl: String, model: String, enteredKey: String) {
-        viewModelScope.launch {
-            val key = enteredKey.ifBlank { runCatching { repo.apiKey().orEmpty() }.getOrDefault("") }
-            if (key.isBlank()) { notify("أدخل مفتاح API أولاً أو احفظ مفتاحاً سابقاً"); return@launch }
-            _state.update { it.copy(busy = true) }
+            _state.update { it.copy(localModelDownloading = true, localModelProgress = 0f) }
             try {
-                aiClient.complete(AiSettings(baseUrl = baseUrl.trim(), model = model.trim(), apiKeyConfigured = true), key, emptyList(), "أجب بكلمة واحدة فقط: متصل")
-                notify("نجح الاتصال بالمزود واستقبل التطبيق رداً")
+                localQwen.download { progress -> _state.update { it.copy(localModelProgress = progress) } }
+                _state.update { it.copy(localModelReady = true, localModelProgress = 1f) }
+                notify("اكتمل تنزيل Qwen المحلي. أصبح جاهزاً للعمل دون إنترنت.")
             } catch (error: Exception) {
-                notify("فشل اختبار الاتصال: ${error.message ?: "خطأ غير معروف"}")
+                notify("تعذر تنزيل Qwen: ${error.message ?: "خطأ غير معروف"}")
             } finally {
-                _state.update { it.copy(busy = false) }
+                _state.update { it.copy(localModelDownloading = false) }
             }
         }
     }
 
-    fun clearAiKey() { viewModelScope.launch { repo.clearApiKey(); notify("تم حذف مفتاح API المحفوظ") } }
+    fun deleteLocalQwen() {
+        viewModelScope.launch {
+            runCatching { localQwen.deleteModel() }
+                .onSuccess { _state.update { it.copy(localModelReady = false, localModelProgress = 0f) }; notify("تم حذف نموذج Qwen المحلي") }
+                .onFailure { notify("تعذر حذف النموذج: ${it.message}") }
+        }
+    }
 
     fun translate(text: String) {
         viewModelScope.launch {

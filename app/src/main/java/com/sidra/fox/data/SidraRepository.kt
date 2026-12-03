@@ -2,8 +2,6 @@ package com.sidra.fox.data
 
 import android.content.Context
 import android.net.Uri
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -23,11 +21,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 private val Context.sidraStore by preferencesDataStore(name = "sidra_preferences")
 
@@ -60,10 +53,6 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
         val questions = intPreferencesKey("questions")
         val likes = intPreferencesKey("likes")
         val dislikes = intPreferencesKey("dislikes")
-        val aiBaseUrl = stringPreferencesKey("ai_base_url")
-        val aiModel = stringPreferencesKey("ai_model")
-        val encryptedApiKey = stringPreferencesKey("ai_key_encrypted")
-        val apiKeyIv = stringPreferencesKey("ai_key_iv")
     }
 
     private fun settingsFrom(p: Preferences) = UserSettings(
@@ -88,14 +77,6 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
     )
 
     val settings: Flow<UserSettings> = context.sidraStore.data.map(::settingsFrom)
-
-    val aiSettings: Flow<AiSettings> = context.sidraStore.data.map { p ->
-        AiSettings(
-            baseUrl = p[Keys.aiBaseUrl] ?: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-            model = p[Keys.aiModel] ?: "qwen3.8-flash",
-            apiKeyConfigured = !p[Keys.encryptedApiKey].isNullOrBlank() && !p[Keys.apiKeyIv].isNullOrBlank()
-        )
-    }
 
     val stats: Flow<SidraStats> = context.sidraStore.data.map { p ->
         SidraStats(
@@ -166,60 +147,6 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
         }
     }
 
-    suspend fun updateAiSettings(baseUrl: String, model: String, apiKey: String?) {
-        require(baseUrl.trim().startsWith("https://", true)) { "عنوان API يجب أن يبدأ بـ HTTPS." }
-        require(model.isNotBlank()) { "اسم النموذج مطلوب." }
-        val encrypted = apiKey?.takeIf { it.isNotBlank() }?.let(::encryptSecret)
-        context.sidraStore.edit { p ->
-            p[Keys.aiBaseUrl] = baseUrl.trim().trimEnd('/')
-            p[Keys.aiModel] = model.trim()
-            if (encrypted != null) {
-                p[Keys.encryptedApiKey] = encrypted.first
-                p[Keys.apiKeyIv] = encrypted.second
-            }
-        }
-    }
-
-    suspend fun apiKey(): String? {
-        val p = context.sidraStore.data.first()
-        val encrypted = p[Keys.encryptedApiKey] ?: return null
-        val iv = p[Keys.apiKeyIv] ?: return null
-        return decryptSecret(encrypted, iv)
-    }
-
-    suspend fun clearApiKey() {
-        context.sidraStore.edit { it.remove(Keys.encryptedApiKey); it.remove(Keys.apiKeyIv) }
-    }
-
-    private fun secretKey(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey("sidra_fox_api_key", null) as? SecretKey)?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        generator.init(
-            KeyGenParameterSpec.Builder(
-                "sidra_fox_api_key",
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setRandomizedEncryptionRequired(true)
-                .build()
-        )
-        return generator.generateKey()
-    }
-
-    private fun encryptSecret(secret: String): Pair<String, String> {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
-        val bytes = cipher.doFinal(secret.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(bytes, Base64.NO_WRAP) to Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-    }
-
-    private fun decryptSecret(encrypted: String, iv: String): String {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
-        return cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)).toString(Charsets.UTF_8)
-    }
-
     suspend fun saveDraft(conversationId: String, draft: String) {
         context.sidraStore.edit { prefs ->
             val current = runCatching { JSONObject(prefs[Keys.draftsJson] ?: "{}") }.getOrElse { JSONObject() }
@@ -262,6 +189,15 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
 
     suspend fun removeLegacyGamificationData() {
         context.sidraStore.edit { it.remove(intPreferencesKey("coins")) }
+    }
+
+    suspend fun removeLegacyCloudAiSettings() {
+        context.sidraStore.edit { prefs ->
+            prefs.remove(stringPreferencesKey("ai_base_url"))
+            prefs.remove(stringPreferencesKey("ai_model"))
+            prefs.remove(stringPreferencesKey("ai_key_encrypted"))
+            prefs.remove(stringPreferencesKey("ai_key_iv"))
+        }
     }
 
     suspend fun updateStats(questionDelta: Int = 0, likeDelta: Int = 0, dislikeDelta: Int = 0) {
@@ -314,16 +250,32 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
 
     suspend fun seedBuiltInKnowledge(): Int = withContext(Dispatchers.IO) {
         val seeded = context.sidraStore.data.first()[Keys.seedVersion] ?: 0
-        if (seeded >= 1) return@withContext 0
+        val existingCount = dao.countKnowledgeNow()
+        // Version 3 repairs older installs where a seed flag was saved while Room stayed empty.
+        // It also completes partial imports instead of trusting a non-zero row count.
+        if (seeded >= 3 && existingCount > 0) return@withContext existingCount
         val combined = buildString {
             context.assets.open("data.txt").bufferedReader(Charsets.UTF_8).use { append(it.readText()) }
             append("\n\n")
             context.assets.open("sidra_extra_qa.txt").bufferedReader(Charsets.UTF_8).use { append(it.readText()) }
         }
         val pairs = parsePairs(combined, "Sidra Fox · قاعدة مدمجة")
-        pairs.chunked(400).forEach { dao.insertKnowledge(it) }
-        context.sidraStore.edit { it[Keys.seedVersion] = 1 }
-        pairs.size
+        check(pairs.isNotEmpty()) { "لم يتم العثور على أزواج سؤال وجواب في ملفات الأصول المدمجة." }
+        val expectedKeys = pairs.asSequence().map { normalize(it.question) }.toSet()
+        val existingKeys = dao.allKnowledgeKeys().toHashSet()
+        val missing = pairs.filter { normalize(it.question) !in existingKeys }
+        missing.chunked(1_000).forEach { dao.insertKnowledge(it) }
+        val verifiedKeys = dao.allKnowledgeKeys().toHashSet()
+        val missingAfterImport = expectedKeys.count { it !in verifiedKeys }
+        check(missingAfterImport == 0) {
+            "استيراد قاعدة المعرفة غير مكتمل: بقي $missingAfterImport سؤالاً من أصل ${expectedKeys.size}."
+        }
+        val insertedCount = dao.countKnowledgeNow()
+        check(insertedCount >= expectedKeys.size) {
+            "عدد الأسئلة في قاعدة البيانات أقل من العدد المتوقع (${expectedKeys.size})."
+        }
+        context.sidraStore.edit { it[Keys.seedVersion] = 3 }
+        insertedCount
     }
 
     suspend fun exportBackup(): String = withContext(Dispatchers.IO) {
@@ -355,8 +307,6 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
                 put("weather", prefs[Keys.weather] ?: "none")
                 put("reverseMessages", prefs[Keys.reverse] ?: false)
                 put("reduceMotion", prefs[Keys.reduceMotion] ?: false)
-                put("aiBaseUrl", prefs[Keys.aiBaseUrl] ?: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
-                put("aiModel", prefs[Keys.aiModel] ?: "qwen3.8-flash")
             })
             put("stats", JSONObject().apply {
                 put("questions", prefs[Keys.questions] ?: 0)
@@ -463,8 +413,6 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
                 p[Keys.weather] = s.optString("weather", "none")
                 p[Keys.reverse] = s.optBoolean("reverseMessages", false)
                 p[Keys.reduceMotion] = s.optBoolean("reduceMotion", false)
-                p[Keys.aiBaseUrl] = s.optString("aiBaseUrl", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
-                p[Keys.aiModel] = s.optString("aiModel", "qwen3.8-flash")
             }
         }
         root.optJSONObject("stats")?.let { stats ->

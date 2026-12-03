@@ -57,12 +57,6 @@ data class UserSettings(
     val voiceSpeed: Float = 1f
 )
 
-data class AiSettings(
-    val baseUrl: String = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-    val model: String = "qwen3.8-flash",
-    val apiKeyConfigured: Boolean = false
-)
-
 data class SidraStats(
     val questions: Int = 0,
     val likes: Int = 0,
@@ -77,11 +71,15 @@ data class SidraState(
     val projects: List<SidraProject> = emptyList(),
     val selectedConversationId: String = "default",
     val settings: UserSettings = UserSettings(),
-    val aiSettings: AiSettings = AiSettings(),
     val stats: SidraStats = SidraStats(),
     val searchQuery: String = "",
     val busy: Boolean = false,
     val typing: Boolean = false,
     val streamingReply: String? = null,
-    val toast: String? = null
+    val toast: String? = null,
+    val localModelReady: Boolean = false,
+    val localModelDownloading: Boolean = false,
+    val localModelProgress: Float = 0f,
+    val knowledgeReady: Boolean = false,
+    val knowledgeImporting: Boolean = true
 )
