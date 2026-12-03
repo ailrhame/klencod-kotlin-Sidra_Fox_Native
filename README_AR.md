@@ -55,3 +55,8 @@
 - **لم يُنفّذ بناء APK فعلي في بيئة الإنشاء هذه** لعدم توفر Android SDK أو Gradle؛ لذلك لا أصف المشروع بأنه مجرّب على جهاز. تمت مراجعة التغييرات وفحوص الملفات والصياغة الساكنة فقط.
 
 المطور: **@N5CR4**
+
+## أيقونة التطبيق
+- ملف الأيقونة المعتمد: `app/src/main/res/drawable/app_icon.png`
+- الدقة: 1024×1024 PNG.
+- يستخدم AndroidManifest.xml المورد `@drawable/app_icon` لكل من `android:icon` و`android:roundIcon`.
