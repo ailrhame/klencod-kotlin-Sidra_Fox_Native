@@ -8,20 +8,29 @@ import android.speech.tts.TextToSpeech
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -32,36 +41,51 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import com.sidra.fox.data.ChatMessage
+import com.sidra.fox.data.Conversation
+import com.sidra.fox.data.ConversationPdfExporter
+import com.sidra.fox.data.SidraProject
+import com.sidra.fox.data.SidraState
 import com.sidra.fox.data.UserSettings
 import com.sidra.fox.ui.theme.SidraPalette
 import com.sidra.fox.ui.theme.palettes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
 private val themes = listOf(
-    "night" to "ليلي", "day" to "نهاري", "midnight" to "منتصف الليل",
-    "forest" to "الغابة", "sunset" to "الغروب", "ocean" to "المحيط",
-    "mono" to "أحادي", "sakura" to "ساكورا", "cyberpunk" to "سايبربانك", "coffee" to "القهوة"
+    "night" to "ليلي", "day" to "نهاري", "midnight" to "منتصف الليل", "forest" to "الغابة",
+    "sunset" to "الغروب", "ocean" to "المحيط", "mono" to "أحادي", "sakura" to "ساكورا",
+    "cyberpunk" to "سايبربانك", "coffee" to "القهوة", "blackgold" to "أسود وذهبي",
+    "silver" to "فضي", "cyberpurple" to "بنفسجي سايبري", "emerald" to "زمردي"
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SidraApp(vm: SidraViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val currentConversationTitle = state.conversations.firstOrNull { it.id == state.selectedConversationId }?.title ?: "Sidra Fox"
     val basePalette = palettes[state.settings.theme] ?: palettes.getValue("night")
     val accentColor = when (state.settings.accent) {
         "violet" -> Color(0xFFB06BFF)
@@ -72,26 +96,100 @@ fun SidraApp(vm: SidraViewModel) {
         "cyan" -> Color(0xFF22D3EE)
         else -> basePalette.primary
     }
-    val p = basePalette.copy(primary = accentColor)
+    val palette = basePalette.copy(primary = accentColor)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
     var input by remember { mutableStateOf("") }
+    var selectedImage by remember { mutableStateOf<android.net.Uri?>(null) }
+    var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
     var showSettings by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
     var toast by remember { mutableStateOf<String?>(null) }
-    val context = LocalContext.current
+    var showProjectDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf<Conversation?>(null) }
+    var projectTitle by remember { mutableStateOf("") }
+    var renameText by remember { mutableStateOf("") }
+    var tts by remember { mutableStateOf<TextToSpeech?>(null) }
 
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let {
-            val name = context.contentResolver.query(it, null, null, null, null)?.use { c ->
-                val index = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (c.moveToFirst() && index >= 0) c.getString(index) else "import.txt"
+            runCatching { context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            val name = context.contentResolver.query(it, null, null, null, null)?.use { cursor ->
+                val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else "import.txt"
             } ?: "import.txt"
             vm.importUri(it, name)
         }
     }
-    val backupPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let {
-            runCatching { context.contentResolver.openInputStream(it)?.bufferedReader()?.use { r -> r.readText() } }
-                .getOrNull()?.let(vm::importBackup)
+            runCatching { context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            selectedImage = it
+        }
+    }
+    val chatDocumentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { selected ->
+            runCatching { context.contentResolver.takePersistableUriPermission(selected, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            val name = context.contentResolver.query(selected, null, null, null, null)?.use { cursor ->
+                val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else "document.txt"
+            } ?: "document.txt"
+            vm.readDocumentForChat(selected, name) { extracted -> input = input + extracted; vm.saveDraft(state.selectedConversationId, input); toast = "تم إرفاق نص الملف بالرسالة" }
+        }
+    }
+    val backupPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { selected ->
+            scope.launch {
+                val json = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(selected)?.bufferedReader()?.use { it.readText() }
+                }
+                if (!json.isNullOrBlank()) vm.importBackup(json) else toast = "تعذرت قراءة ملف النسخة الاحتياطية"
+            }
+        }
+    }
+    val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        uri?.let { selected ->
+            scope.launch {
+                runCatching {
+                    val json = vm.exportBackup()
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(selected)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                            ?: error("تعذر إنشاء ملف النسخة الاحتياطية")
+                    }
+                }.onSuccess { toast = "تم حفظ النسخة الاحتياطية" }
+                    .onFailure { toast = "تعذر التصدير: ${it.message}" }
+            }
+        }
+    }
+    val exportTextPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        uri?.let { selected ->
+            val content = buildConversationText(currentConversationTitle, state.messages)
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(selected)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+                            ?: error("تعذر إنشاء ملف النص")
+                    }
+                }.onSuccess { toast = "تم تصدير المحادثة TXT" }
+                    .onFailure { toast = "تعذر تصدير TXT: ${it.message}" }
+            }
+        }
+    }
+    val exportPdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+        uri?.let { selected ->
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(selected)?.use { output ->
+                            ConversationPdfExporter.write(currentConversationTitle, state.messages, output)
+                        } ?: error("تعذر إنشاء ملف PDF")
+                    }
+                }.onSuccess { toast = "تم تصدير المحادثة PDF" }
+                    .onFailure { toast = "تعذر تصدير PDF: ${it.message}" }
+            }
         }
     }
     val speechPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -100,200 +198,460 @@ fun SidraApp(vm: SidraViewModel) {
             if (!spoken.isNullOrBlank()) input = listOf(input, spoken).filter { it.isNotBlank() }.joinToString(" ")
         }
     }
-    var tts by remember { mutableStateOf<TextToSpeech?>(null) }
-    DisposableEffect(context) {
-        val engine = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) tts?.language = Locale("ar")
-        }
-        tts = engine
-        onDispose { engine.stop(); engine.shutdown(); tts = null }
-    }
 
-    LaunchedEffect(state.toast) {
-        if (state.toast != null) {
-            toast = state.toast
-            kotlinx.coroutines.delay(2300)
+    DisposableEffect(context) {
+        val holder = arrayOfNulls<TextToSpeech>(1)
+        val engine = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) holder[0]?.language = Locale("ar")
+        }
+        holder[0] = engine
+        tts = engine
+        onDispose { engine.stop(); engine.shutdown(); holder[0] = null; tts = null }
+    }
+    LaunchedEffect(state.settings.voiceSpeed) { tts?.setSpeechRate(state.settings.voiceSpeed) }
+    LaunchedEffect(state.selectedConversationId) {
+        search = ""
+        showSearch = false
+        vm.loadDraft(state.selectedConversationId) { input = it }
+    }
+    LaunchedEffect(state.toast) { if (state.toast != null) toast = state.toast }
+    LaunchedEffect(toast) {
+        if (toast != null) {
+            kotlinx.coroutines.delay(2400)
             toast = null
             vm.clearToast()
         }
     }
 
-    Surface(Modifier.fillMaxSize(), color = p.background) {
-        Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().background(palette.background).windowInsetsPadding(WindowInsets.safeDrawing)) {
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(drawerContainerColor = palette.panel, drawerContentColor = palette.text) {
+                NavigationPanel(
+                    state = state,
+                    palette = palette,
+                    onNewChat = { vm.newConversation(); scope.launch { drawerState.close() } },
+                    onSelect = { vm.selectConversation(it); scope.launch { drawerState.close() } },
+                    onCreateProject = { showProjectDialog = true },
+                    onNewInProject = { vm.newConversation(it); scope.launch { drawerState.close() } },
+                    onDeleteProject = vm::deleteProject,
+                    onArchive = vm::archiveConversation,
+                    onPin = vm::pinConversation,
+                    onDelete = vm::deleteConversation,
+                    onRename = { showRenameDialog = it; renameText = it.title },
+                    onMove = vm::moveConversation,
+                    onSettings = { showSettings = true; scope.launch { drawerState.close() } }
+                )
+            }
+        }
+    ) {
+        Surface(Modifier.fillMaxSize(), color = palette.background) {
             Column(Modifier.fillMaxSize()) {
-                TopBar(p, onSearch = { showSearch = !showSearch }, onSettings = { showSettings = true })
-                StatsStrip(p, state.stats.xp, state.stats.coins, state.stats.level)
+                TopBar(
+                    title = currentConversationTitle,
+                    palette = palette,
+                    connected = state.aiSettings.apiKeyConfigured,
+                    onMenu = { scope.launch { drawerState.open() } },
+                    onNewChat = vm::newConversation,
+                    onSearch = { showSearch = !showSearch },
+                    onSettings = { showSettings = true }
+                )
                 AnimatedVisibility(showSearch) {
                     Row(
-                        Modifier.fillMaxWidth().background(p.panel).padding(horizontal = 12.dp, vertical = 8.dp),
+                        Modifier.fillMaxWidth().background(palette.panel).padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         BasicTextField(
-                            value = state.searchQuery,
-                            onValueChange = vm::setSearch,
-                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(20.dp))
-                                .background(p.surface).padding(12.dp),
+                            value = search,
+                            onValueChange = { search = it; vm.setSearch(it) },
+                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(18.dp)).background(palette.surface).padding(12.dp),
                             singleLine = true,
-                            textStyle = androidx.compose.ui.text.TextStyle(color = p.text, fontSize = 14.sp),
-                            decorationBox = { inner -> Box { if (state.searchQuery.isEmpty()) Text("ابحث في المحادثة...", color = p.muted); inner() } }
+                            textStyle = androidx.compose.ui.text.TextStyle(color = palette.text, fontSize = 14.sp),
+                            decorationBox = { inner -> Box { if (search.isEmpty()) Text("ابحث في هذه المحادثة...", color = palette.muted); inner() } }
                         )
-                        IconButton(onClick = { vm.setSearch(""); showSearch = false }) { Icon(Icons.Default.Close, null, tint = p.dim) }
+                        IconButton(onClick = { search = ""; vm.setSearch(""); showSearch = false }) { Icon(Icons.Default.Close, null, tint = palette.dim) }
                     }
                 }
+                val filtered = state.messages.filter { state.searchQuery.isBlank() || it.text.contains(state.searchQuery, true) }
                 if (state.messages.any { it.pinned }) {
-                    Row(Modifier.fillMaxWidth().background(p.panel).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        state.messages.filter { it.pinned }.take(4).forEach {
-                            Surface(color = p.surface, shape = RoundedCornerShape(14.dp), modifier = Modifier.weight(1f)) {
-                                Text(it.text.take(22), Modifier.padding(7.dp), color = p.text, fontSize = 10.sp, maxLines = 1)
+                    Row(Modifier.fillMaxWidth().background(palette.panel).padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        state.messages.filter { it.pinned }.take(3).forEach { pinned ->
+                            Surface(color = palette.surface, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f).clickable { search = pinned.text.take(20); vm.setSearch(search); showSearch = true }) {
+                                Text(pinned.text.take(26), Modifier.padding(7.dp), color = palette.text, fontSize = 10.sp, maxLines = 1)
                             }
                         }
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
+                    WallpaperLayer(state.settings.wallpaper, palette, Modifier.fillMaxSize())
+                    WeatherLayer(state.settings.weather, palette, Modifier.fillMaxSize())
                     ChatArea(
-                        messages = state.messages.filter { state.searchQuery.isBlank() || it.text.contains(state.searchQuery, true) },
+                        messages = filtered,
+                        streamingReply = state.streamingReply,
+                        typing = state.typing,
                         settings = state.settings,
-                        palette = p,
+                        palette = palette,
                         onPin = vm::pin,
                         onLike = vm::like,
                         onDislike = vm::dislike,
-                        onTranslate = vm::translateMessage,
-                        onSpeak = { text -> tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "zenith-${text.hashCode()}") }
+                        onTranslate = vm::translate,
+                        onSpeak = { text -> tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "sidra-${text.hashCode()}") },
+                        onCopy = { clipboard.setText(AnnotatedString(it)); toast = "تم نسخ النص" },
+                        onReply = { replyingTo = it },
+                        onEdit = { message ->
+                            input = message.text
+                            selectedImage = message.attachmentUri?.let { android.net.Uri.parse(it) }
+                            vm.saveDraft(state.selectedConversationId, message.text)
+                            replyingTo = null
+                            vm.editAndRemoveFollowing(message)
+                        },
+                        onDelete = vm::deleteMessage,
+                        onRegenerate = vm::regenerateLastReply
                     )
-                    WeatherLayer(state.settings.weather, p, Modifier.fillMaxSize())
-                    if (state.busy) {
-                        Surface(Modifier.align(Alignment.BottomCenter).padding(12.dp), color = p.surface, shape = CircleShape) {
-                            Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = p.primary)
-                                Spacer(Modifier.width(8.dp)); Text("Sidra Fox تكتب...", color = p.dim, fontSize = 12.sp)
-                            }
-                        }
-                    }
                 }
                 Composer(
                     input = input,
-                    onInput = { input = it },
-                    palette = p,
-                    onSend = { vm.sendMessage(input); input = "" },
+                    onInput = { input = it; vm.saveDraft(state.selectedConversationId, it) },
+                    selectedImage = selectedImage,
+                    onRemoveImage = { selectedImage = null },
+                    replyingTo = replyingTo,
+                    onClearReply = { replyingTo = null },
+                    palette = palette,
+                    canSend = !state.busy && !state.typing && state.streamingReply == null,
+                    isGenerating = state.typing || state.streamingReply != null,
+                    onSend = {
+                        if (vm.sendMessage(input, selectedImage, replyingTo?.id)) {
+                            input = ""; selectedImage = null; replyingTo = null
+                        }
+                    },
+                    onStop = vm::stopGeneration,
+                    onAttach = { imagePicker.launch(arrayOf("image/*")) },
+                    onAttachFile = { chatDocumentPicker.launch(arrayOf("text/plain", "application/pdf", "application/octet-stream")) },
                     onEmoji = { input += " 😊" },
                     onMic = {
                         if (SpeechRecognizer.isRecognitionAvailable(context)) {
                             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA")
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-IQ")
                                 putExtra(RecognizerIntent.EXTRA_PROMPT, "تحدث الآن")
                             }
                             speechPicker.launch(intent)
                         } else toast = "خدمة التعرف الصوتي غير متاحة على هذا الجهاز"
                     }
                 )
-            }
-
-            if (showSettings) {
-                SettingsSheet(
-                    settings = state.settings,
-                    palette = p,
-                    stats = state.stats,
-                    onClose = { showSettings = false },
-                    onTheme = vm::chooseTheme,
-                    onFont = vm::setFont,
-                    onFontSize = vm::setFontSize,
-                    onBubble = vm::setBubble,
-                    onWeather = vm::setWeather,
-                    onAccent = vm::setAccent,
-                    onMessageStyle = vm::setMessageStyle,
-                    onReverse = vm::reverseMessages,
-                    onClearChat = vm::clearChat,
-                    onClearMemory = vm::clearKnowledge,
-                    onImport = { filePicker.launch(arrayOf("text/plain", "application/pdf", "application/octet-stream")) },
-                    onImportBackup = { backupPicker.launch(arrayOf("application/json", "text/plain")) },
-                    onExportBackup = {
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "application/json"
-                            putExtra(Intent.EXTRA_TEXT, vm.exportBackup())
-                        }
-                        context.startActivity(Intent.createChooser(send, "تصدير نسخة SIDRA"))
-                    },
-                    onGame = vm::startGame,
-                )
-            }
-            if (toast != null) {
-                Surface(
-                    Modifier.align(Alignment.BottomCenter).padding(bottom = 88.dp, start = 20.dp, end = 20.dp)
-                        .shadow(12.dp, RoundedCornerShape(24.dp)),
-                    color = p.surface, shape = RoundedCornerShape(24.dp)
+                NavigationBar(
+                    modifier = Modifier.height(58.dp),
+                    containerColor = palette.panel,
+                    tonalElevation = 0.dp
                 ) {
-                    Text(toast!!, Modifier.padding(horizontal = 18.dp, vertical = 12.dp), color = p.text, fontSize = 13.sp)
+                    NavigationBarItem(
+                        selected = !showSettings,
+                        onClick = { showSettings = false },
+                        icon = { Icon(Icons.Default.ChatBubbleOutline, null) },
+                        label = { Text("محادثة", fontSize = 10.sp) }
+                    )
+                    NavigationBarItem(
+                        selected = false,
+                        onClick = { showSettings = false; scope.launch { drawerState.open() } },
+                        icon = { Icon(Icons.Default.FolderOpen, null) },
+                        label = { Text("مشاريع", fontSize = 10.sp) }
+                    )
+                    NavigationBarItem(
+                        selected = showSettings,
+                        onClick = { showSettings = true },
+                        icon = { Icon(Icons.Default.Tune, null) },
+                        label = { Text("الإعدادات", fontSize = 10.sp) }
+                    )
                 }
             }
         }
     }
+
+    if (showSettings) {
+        SettingsSheet(
+            state = state,
+            palette = palette,
+            onClose = { showSettings = false },
+            onTheme = vm::chooseTheme,
+            onFont = vm::setFont,
+            onFontSize = vm::setFontSize,
+            onLineHeight = vm::setLineHeight,
+            onBubble = vm::setBubble,
+            onWeather = vm::setWeather,
+            onAccent = vm::setAccent,
+            onUserMessageStyle = vm::setUserMessageStyle,
+            onAssistantMessageStyle = vm::setAssistantMessageStyle,
+            onUserBubbleTint = vm::setUserBubbleTint,
+            onAssistantBubbleTint = vm::setAssistantBubbleTint,
+            onDensity = vm::setDensity,
+            onStreamSpeed = vm::setStreamSpeed,
+            onVoiceSpeed = vm::setVoiceSpeed,
+            onReduceMotion = vm::setReduceMotion,
+            onWallpaper = vm::setWallpaper,
+            onReverse = vm::reverseMessages,
+            onClearChat = vm::clearChat,
+            onClearMemory = vm::clearKnowledge,
+            onImport = { documentPicker.launch(arrayOf("text/plain", "application/pdf", "application/octet-stream")) },
+            onImportBackup = { backupPicker.launch(arrayOf("application/json", "text/plain")) },
+            onExportBackup = { exportPicker.launch("Sidra-Fox-backup.json") },
+            onExportText = { exportTextPicker.launch("Sidra-Fox-chat.txt") },
+            onExportPdf = { exportPdfPicker.launch("Sidra-Fox-chat.pdf") },
+            onGame = vm::startGame,
+            onSaveAi = vm::saveAiSettings,
+            onTestAi = vm::testAiSettings,
+            onClearApiKey = vm::clearAiKey
+        )
+    }
+    if (showProjectDialog) {
+        TextEntryDialog("مشروع جديد", "اسم المشروع", projectTitle, onValueChange = { projectTitle = it }, onDismiss = { showProjectDialog = false }) {
+            vm.createProject(projectTitle); projectTitle = ""; showProjectDialog = false
+        }
+    }
+    showRenameDialog?.let { conversation ->
+        TextEntryDialog("إعادة تسمية المحادثة", "اسم المحادثة", renameText, onValueChange = { renameText = it }, onDismiss = { showRenameDialog = null }) {
+            vm.renameConversation(conversation, renameText); showRenameDialog = null
+        }
+    }
+    toast?.let { message ->
+        Surface(
+            Modifier.align(Alignment.BottomCenter).padding(18.dp), color = palette.surface, shape = RoundedCornerShape(22.dp), shadowElevation = 12.dp
+        ) {
+            Text(message, Modifier.padding(horizontal = 18.dp, vertical = 12.dp), color = palette.text, fontSize = 13.sp)
+        }
+    }
+    }
 }
 
+
 @Composable
-private fun TopBar(p: SidraPalette, onSearch: () -> Unit, onSettings: () -> Unit) {
+private fun TopBar(
+    title: String,
+    palette: SidraPalette,
+    connected: Boolean,
+    onMenu: () -> Unit,
+    onNewChat: () -> Unit,
+    onSearch: () -> Unit,
+    onSettings: () -> Unit
+) {
     Row(
-        Modifier.fillMaxWidth().height(56.dp).background(p.panel).padding(horizontal = 14.dp),
+        Modifier.fillMaxWidth().height(62.dp).background(palette.panel).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(Modifier.size(36.dp).clip(RoundedCornerShape(12.dp)).background(Brush.linearGradient(listOf(p.secondary, p.primary))), contentAlignment = Alignment.Center) {
-            Icon(Icons.Default.Star, null, tint = androidx.compose.ui.graphics.Color.White)
+        IconButton(onClick = onMenu) { Icon(Icons.Default.Menu, null, tint = palette.text) }
+        Box(Modifier.size(34.dp).clip(RoundedCornerShape(12.dp)).background(Brush.linearGradient(listOf(palette.secondary, palette.primary))), contentAlignment = Alignment.Center) {
+            Icon(Icons.Default.Pets, null, tint = Color.White)
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(9.dp))
         Column(Modifier.weight(1f)) {
-            Text("Sidra Fox", color = p.text, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+            Text(title, color = palette.text, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(p.success))
-                Spacer(Modifier.width(5.dp)); Text("متصل الآن", color = p.dim, fontSize = 11.sp)
+                Box(Modifier.size(6.dp).clip(CircleShape).background(if (connected) palette.success else palette.warning))
+                Spacer(Modifier.width(5.dp))
+                Text(if (connected) "المساعد السحابي مهيأ" else "الوضع المحلي", color = palette.dim, fontSize = 10.sp)
             }
         }
-        IconButton(onClick = onSearch) { Icon(Icons.Default.Search, null, tint = p.text) }
-        IconButton(onClick = onSettings) { Icon(Icons.Default.MoreVert, null, tint = p.text) }
+        IconButton(onClick = onNewChat) { Icon(Icons.Default.AddComment, null, tint = palette.text) }
+        IconButton(onClick = onSearch) { Icon(Icons.Default.Search, null, tint = palette.text) }
+        IconButton(onClick = onSettings) { Icon(Icons.Default.Tune, null, tint = palette.text) }
     }
 }
 
 @Composable
-private fun StatsStrip(p: SidraPalette, xp: Int, coins: Int, level: Int) {
+private fun NavigationPanel(
+    state: SidraState,
+    palette: SidraPalette,
+    onNewChat: () -> Unit,
+    onSelect: (String) -> Unit,
+    onCreateProject: () -> Unit,
+    onNewInProject: (String) -> Unit,
+    onDeleteProject: (SidraProject) -> Unit,
+    onArchive: (Conversation) -> Unit,
+    onPin: (Conversation) -> Unit,
+    onDelete: (Conversation) -> Unit,
+    onRename: (Conversation) -> Unit,
+    onMove: (Conversation, String?) -> Unit,
+    onSettings: () -> Unit
+) {
+    val active = state.conversations.filter { !it.archived }
+    val archived = state.conversations.filter { it.archived }
+    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(Brush.linearGradient(listOf(palette.secondary, palette.primary))), contentAlignment = Alignment.Center) {
+                Icon(Icons.Default.AutoAwesome, null, tint = Color.White)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Sidra Fox", color = palette.text, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
+                Text("مساحة المحادثات الذكية", color = palette.dim, fontSize = 11.sp)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onNewChat, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(15.dp)) {
+            Icon(Icons.Default.Add, null); Spacer(Modifier.width(7.dp)); Text("محادثة جديدة")
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("المشاريع", color = palette.primary, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            IconButton(onClick = onCreateProject, modifier = Modifier.size(30.dp)) { Icon(Icons.Default.CreateNewFolder, null, tint = palette.primary) }
+        }
+        if (state.projects.isNotEmpty()) {
+            state.projects.forEach { project ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Folder, null, tint = palette.secondary, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(project.title, Modifier.weight(1f), color = palette.text, fontSize = 13.sp, maxLines = 1)
+                    IconButton(onClick = { onNewInProject(project.id) }, modifier = Modifier.size(28.dp)) { Icon(Icons.Default.Add, null, tint = palette.primary, modifier = Modifier.size(16.dp)) }
+                    IconButton(onClick = { onDeleteProject(project) }, modifier = Modifier.size(28.dp)) { Icon(Icons.Default.DeleteOutline, null, tint = palette.muted, modifier = Modifier.size(15.dp)) }
+                }
+                state.conversations.filter { it.projectId == project.id && !it.archived }.forEach { conversation ->
+                    ConversationRow(conversation, state.selectedConversationId, palette, state.projects, onSelect, onArchive, onPin, onDelete, onRename, onMove, indented = true)
+                }
+            }
+        } else {
+            Text("أنشئ مشروعاً لتنظيم المحادثات حسب الموضوع.", color = palette.muted, fontSize = 11.sp, modifier = Modifier.padding(vertical = 6.dp))
+        }
+        Text("المحادثات", color = palette.primary, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            items(active.filter { it.projectId == null }, key = { it.id }) { item ->
+                ConversationRow(item, state.selectedConversationId, palette, state.projects, onSelect, onArchive, onPin, onDelete, onRename, onMove)
+            }
+            if (archived.isNotEmpty()) {
+                item { Text("الأرشيف", color = palette.dim, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp, bottom = 5.dp)) }
+                items(archived, key = { "archived-${it.id}" }) { item ->
+                    ConversationRow(item, state.selectedConversationId, palette, state.projects, onSelect, onArchive, onPin, onDelete, onRename, onMove)
+                }
+            }
+        }
+        Divider(color = palette.dim.copy(alpha = .2f))
+        Row(Modifier.fillMaxWidth().clickable(onClick = onSettings).padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Settings, null, tint = palette.dim)
+            Spacer(Modifier.width(9.dp)); Text("الإعدادات", color = palette.text, fontSize = 13.sp)
+        }
+        Text("المطور: @N5CR4", color = palette.muted, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
+    }
+}
+
+@Composable
+private fun ConversationRow(
+    conversation: Conversation,
+    selectedId: String,
+    palette: SidraPalette,
+    projects: List<SidraProject>,
+    onSelect: (String) -> Unit,
+    onArchive: (Conversation) -> Unit,
+    onPin: (Conversation) -> Unit,
+    onDelete: (Conversation) -> Unit,
+    onRename: (Conversation) -> Unit,
+    onMove: (Conversation, String?) -> Unit,
+    indented: Boolean = false
+) {
+    var expanded by remember(conversation.id) { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth().height(44.dp).background(p.panel).padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        StatChip("★", "$xp XP", p.accent, p)
-        StatChip("◈", "$coins", p.warning, p)
-        StatChip("♛", "LEVEL $level", p.secondary, p)
-    }
-}
-
-@Composable
-private fun StatChip(icon: String, value: String, tint: androidx.compose.ui.graphics.Color, p: SidraPalette) {
-    Row(Modifier.clip(RoundedCornerShape(14.dp)).background(p.surface.copy(alpha = .55f))
-        .border(1.dp, p.text.copy(alpha = .07f), RoundedCornerShape(14.dp)).padding(horizontal = 12.dp, vertical = 5.dp),
+        Modifier.fillMaxWidth().padding(start = if (indented) 18.dp else 0.dp).clip(RoundedCornerShape(12.dp))
+            .background(if (selectedId == conversation.id) palette.primary.copy(alpha = .14f) else Color.Transparent)
+            .clickable { onSelect(conversation.id) }.padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(icon, color = tint, fontSize = 13.sp); Spacer(Modifier.width(6.dp))
-        Text(value, color = p.text, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Icon(if (conversation.archived) Icons.Default.Archive else Icons.Default.ChatBubbleOutline, null, tint = if (selectedId == conversation.id) palette.primary else palette.dim, modifier = Modifier.size(17.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(conversation.title, Modifier.weight(1f), color = palette.text, fontSize = 12.sp, maxLines = 1)
+        if (conversation.pinned) Icon(Icons.Default.PushPin, null, tint = palette.warning, modifier = Modifier.size(12.dp))
+        Box {
+            IconButton(onClick = { expanded = true }, modifier = Modifier.size(26.dp)) { Icon(Icons.Default.MoreVert, null, tint = palette.dim, modifier = Modifier.size(17.dp)) }
+            DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                DropdownMenuItem(text = { Text("إعادة تسمية") }, onClick = { expanded = false; onRename(conversation) }, leadingIcon = { Icon(Icons.Default.Edit, null) })
+                DropdownMenuItem(text = { Text(if (conversation.pinned) "إلغاء التثبيت" else "تثبيت") }, onClick = { expanded = false; onPin(conversation) }, leadingIcon = { Icon(Icons.Default.PushPin, null) })
+                DropdownMenuItem(text = { Text(if (conversation.archived) "استعادة" else "أرشفة") }, onClick = { expanded = false; onArchive(conversation) }, leadingIcon = { Icon(Icons.Default.Archive, null) })
+                if (conversation.projectId != null) DropdownMenuItem(text = { Text("إزالة من المشروع") }, onClick = { expanded = false; onMove(conversation, null) }, leadingIcon = { Icon(Icons.Default.FolderOpen, null) })
+                projects.filter { it.id != conversation.projectId }.forEach { project ->
+                    DropdownMenuItem(text = { Text("نقل إلى ${project.title}") }, onClick = { expanded = false; onMove(conversation, project.id) }, leadingIcon = { Icon(Icons.Default.Folder, null) })
+                }
+                DropdownMenuItem(text = { Text("حذف") }, onClick = { expanded = false; onDelete(conversation) }, leadingIcon = { Icon(Icons.Default.Delete, null) })
+            }
+        }
     }
 }
 
 @Composable
 private fun ChatArea(
     messages: List<ChatMessage>,
+    streamingReply: String?,
+    typing: Boolean,
     settings: UserSettings,
     palette: SidraPalette,
     onPin: (ChatMessage) -> Unit,
     onLike: (ChatMessage) -> Unit,
     onDislike: (ChatMessage) -> Unit,
     onTranslate: (String) -> Unit,
-    onSpeak: (String) -> Unit
+    onSpeak: (String) -> Unit,
+    onCopy: (String) -> Unit,
+    onReply: (ChatMessage) -> Unit,
+    onEdit: (ChatMessage) -> Unit,
+    onDelete: (ChatMessage) -> Unit,
+    onRegenerate: () -> Unit
 ) {
-    LazyColumn(
-        Modifier.fillMaxSize().background(palette.background).padding(horizontal = 14.dp, vertical = 12.dp),
-        reverseLayout = false,
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        items(messages, key = { it.id }) { message ->
-            MessageBubble(message, settings, palette, onPin, onLike, onDislike, onTranslate, onSpeak)
+    val listState = rememberLazyListState()
+    val gap = when (settings.density) { "spacious" -> 18.dp; "balanced" -> 12.dp; else -> 7.dp }
+    val latestAssistantId = messages.lastOrNull()?.takeIf { it.sender != "user" }?.id
+    LaunchedEffect(messages.lastOrNull()?.id, streamingReply?.length, typing) {
+        val lastIndex = messages.size + if (streamingReply != null || typing) 1 else 0
+        if (lastIndex > 0) {
+            if (settings.reduceMotion) listState.scrollToItem(lastIndex - 1)
+            else listState.animateScrollToItem(lastIndex - 1)
+        }
+    }
+    if (messages.isEmpty() && streamingReply == null && !typing) {
+        EmptyWelcome(palette)
+    } else {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(gap)
+        ) {
+            items(messages, key = { it.id }) { message ->
+                val reply = messages.firstOrNull { it.id == message.replyToMessageId }?.text
+                MessageBubble(
+                    message, reply, settings, palette,
+                    onPin, onLike, onDislike, onTranslate, onSpeak, onCopy, onReply, onEdit, onDelete,
+                    canRegenerate = message.id == latestAssistantId,
+                    onRegenerate = onRegenerate
+                )
+            }
+            if (typing) item(key = "sidra-typing") { TypingIndicator(palette, settings.reduceMotion) }
+            if (streamingReply != null) item(key = "sidra-streaming") { StreamingBubble(streamingReply, settings, palette, onCopy) }
+        }
+    }
+}
+
+@Composable
+private fun EmptyWelcome(palette: SidraPalette) {
+    Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(76.dp).clip(RoundedCornerShape(26.dp)).background(Brush.linearGradient(listOf(palette.secondary, palette.primary))), contentAlignment = Alignment.Center) {
+            Icon(Icons.Default.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(38.dp))
+        }
+        Spacer(Modifier.height(18.dp))
+        Text("مرحباً بك في Sidra Fox", color = palette.text, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        Text("ابدأ محادثة جديدة، أو ارفع ملفاً، أو اسأل من قاعدة المعرفة المحلية.", color = palette.dim, fontSize = 13.sp, lineHeight = 20.sp)
+        Spacer(Modifier.height(14.dp))
+    }
+}
+
+@Composable
+private fun TypingIndicator(palette: SidraPalette, reduceMotion: Boolean) {
+    val alphas = if (reduceMotion) {
+        listOf(.8f, .8f, .8f)
+    } else {
+        val transition = rememberInfiniteTransition(label = "sidra-typing")
+        val a by transition.animateFloat(.2f, 1f, infiniteRepeatable(tween(450), RepeatMode.Reverse), label = "a")
+        val b by transition.animateFloat(.2f, 1f, infiniteRepeatable(tween(450, delayMillis = 120), RepeatMode.Reverse), label = "b")
+        val c by transition.animateFloat(.2f, 1f, infiniteRepeatable(tween(450, delayMillis = 240), RepeatMode.Reverse), label = "c")
+        listOf(a, b, c)
+    }
+    Surface(color = palette.surface, shape = RoundedCornerShape(18.dp), shadowElevation = 2.dp) {
+        Row(Modifier.padding(horizontal = 13.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+            alphas.forEach { alpha -> Box(Modifier.size(6.dp).clip(CircleShape).background(palette.primary.copy(alpha = alpha))) }
+            Spacer(Modifier.width(9.dp))
+            Text("سدرة تكتب…", color = palette.dim, fontSize = 12.sp)
         }
     }
 }
@@ -301,259 +659,539 @@ private fun ChatArea(
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
+    replyText: String?,
     settings: UserSettings,
-    p: SidraPalette,
+    palette: SidraPalette,
     onPin: (ChatMessage) -> Unit,
     onLike: (ChatMessage) -> Unit,
     onDislike: (ChatMessage) -> Unit,
     onTranslate: (String) -> Unit,
-    onSpeak: (String) -> Unit
+    onSpeak: (String) -> Unit,
+    onCopy: (String) -> Unit,
+    onReply: (ChatMessage) -> Unit,
+    onEdit: (ChatMessage) -> Unit,
+    onDelete: (ChatMessage) -> Unit,
+    canRegenerate: Boolean,
+    onRegenerate: () -> Unit
 ) {
     val user = message.sender == "user"
-    val radius = if (settings.messageStyle == "minimal") 12 else settings.bubbleRadius
+    var menuExpanded by remember(message.id) { mutableStateOf(false) }
+    var confirmDelete by remember(message.id) { mutableStateOf(false) }
+    val style = if (user) settings.userMessageStyle else settings.assistantMessageStyle
+    val radius = if (style == "minimal") 14 else settings.bubbleRadius
     val shape = RoundedCornerShape(
-        topStart = radius.dp,
-        topEnd = radius.dp,
-        bottomStart = if (user) 6.dp else radius.dp,
-        bottomEnd = if (user) radius.dp else 6.dp
+        topStart = radius.dp, topEnd = radius.dp,
+        bottomStart = if (user) 5.dp else radius.dp,
+        bottomEnd = if (user) radius.dp else 5.dp
     )
-    Column(
-        Modifier.fillMaxWidth(),
-        horizontalAlignment = if (user xor settings.reverseMessages) Alignment.End else Alignment.Start
-    ) {
-        Column(
-            Modifier.fillMaxWidth(if (settings.messageStyle == "minimal") .92f else .85f)
-                .then(if (settings.messageStyle == "outline") Modifier.border(1.dp, if (user) p.primary else p.muted, shape) else Modifier.shadow(3.dp, shape))
-                .clip(shape)
-                .then(
-                    if (settings.messageStyle == "gradient" || settings.messageStyle == "classic") {
-                        Modifier.background(
-                            if (user) Brush.linearGradient(listOf(p.userBubbleStart, p.userBubbleEnd))
-                            else Brush.linearGradient(listOf(p.botBubble, if (settings.messageStyle == "gradient") p.surface2 else p.botBubble)),
-                            shape
-                        )
-                    } else {
-                        Modifier.background(if (settings.messageStyle == "outline") p.surface.copy(alpha = .25f) else p.surface, shape)
+    val bubbleTint = bubbleTintColor(if (user) settings.userBubbleTint else settings.assistantBubbleTint, palette, user)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val maxBubble = maxWidth * .86f
+        Column(horizontalAlignment = if (user xor settings.reverseMessages) Alignment.End else Alignment.Start, modifier = Modifier.fillMaxWidth()) {
+            Column(
+                Modifier.widthIn(max = maxBubble).wrapContentWidth()
+                    .then(if (style == "outline") Modifier.border(1.dp, bubbleTint, shape) else Modifier)
+                    .shadow(if (style == "minimal") 0.dp else 2.dp, shape)
+                    .clip(shape)
+                    .background(bubbleBrush(user, style, palette, if (user) settings.userBubbleTint else settings.assistantBubbleTint), shape)
+                    .padding(horizontal = if (settings.density == "spacious") 16.dp else 12.dp, vertical = if (settings.density == "spacious") 12.dp else 8.dp)
+            ) {
+                if (!replyText.isNullOrBlank()) {
+                    Surface(color = palette.primary.copy(alpha = .12f), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Text(replyText.take(110), Modifier.padding(7.dp), color = if (user) Color.White.copy(alpha = .88f) else palette.dim, fontSize = 10.sp, maxLines = 2)
                     }
-                )
-                .padding(horizontal = 14.dp, vertical = if (settings.messageStyle == "minimal") 7.dp else 10.dp)
-        ) {
-            Text(
-                message.text,
-                color = if (user && settings.messageStyle != "minimal" && settings.messageStyle != "outline") androidx.compose.ui.graphics.Color.White else p.text,
-                fontSize = settings.fontSize.sp,
-                lineHeight = (settings.fontSize * settings.lineHeight).sp,
-                fontFamily = nativeFont(settings.font)
-            )
-            Spacer(Modifier.height(5.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp)), color = if (user && settings.messageStyle != "minimal" && settings.messageStyle != "outline") androidx.compose.ui.graphics.Color.White.copy(alpha = .7f) else p.muted, fontSize = 10.sp)
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = { onPin(message) }, modifier = Modifier.size(25.dp)) {
-                    Icon(Icons.Default.PushPin, null, tint = if (message.pinned) p.primary else p.dim, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.height(6.dp))
+                }
+                message.attachmentUri?.let { uri ->
+                    AsyncImage(
+                        model = android.net.Uri.parse(uri), contentDescription = "الصورة المرفقة",
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 230.dp).clip(RoundedCornerShape(12.dp))
+                    )
+                    Spacer(Modifier.height(7.dp))
+                }
+                SelectionContainer {
+                    if (user) {
+                        Text(message.text, color = if (style == "classic" || style == "gradient") Color.White else palette.text, fontSize = settings.fontSize.sp, lineHeight = (settings.fontSize * settings.lineHeight).sp, fontFamily = nativeFont(settings.font))
+                    } else MarkdownBody(message.text, settings, palette)
+                }
+                Row(Modifier.padding(top = 4.dp).align(Alignment.End), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                    if (message.editedAt != null) Text("معدلة · ", color = palette.muted, fontSize = 8.sp)
+                    Text(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp)), color = if (user && style != "minimal" && style != "outline") Color.White.copy(alpha = .72f) else palette.muted, fontSize = 9.sp)
+                    if (message.pinned) { Spacer(Modifier.width(4.dp)); Icon(Icons.Default.PushPin, null, tint = palette.warning, modifier = Modifier.size(11.dp)) }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(22.dp)) { Icon(Icons.Default.MoreHoriz, null, tint = if (user) Color.White.copy(alpha = .75f) else palette.muted, modifier = Modifier.size(17.dp)) }
+                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            DropdownMenuItem(text = { Text("نسخ") }, leadingIcon = { Icon(Icons.Default.ContentCopy, null) }, onClick = { menuExpanded = false; onCopy(message.text) })
+                            DropdownMenuItem(text = { Text("اقتباس والرد") }, leadingIcon = { Icon(Icons.Default.Reply, null) }, onClick = { menuExpanded = false; onReply(message) })
+                            if (user) DropdownMenuItem(text = { Text("تعديل وإعادة الإرسال") }, leadingIcon = { Icon(Icons.Default.Edit, null) }, onClick = { menuExpanded = false; onEdit(message) })
+                            DropdownMenuItem(text = { Text(if (message.pinned) "إلغاء التثبيت" else "تثبيت") }, leadingIcon = { Icon(Icons.Default.PushPin, null) }, onClick = { menuExpanded = false; onPin(message) })
+                            if (!user && canRegenerate) DropdownMenuItem(text = { Text("إعادة إنشاء الرد") }, leadingIcon = { Icon(Icons.Default.Refresh, null) }, onClick = { menuExpanded = false; onRegenerate() })
+                            DropdownMenuItem(text = { Text("حذف") }, leadingIcon = { Icon(Icons.Default.DeleteOutline, null) }, onClick = { menuExpanded = false; confirmDelete = true })
+                        }
+                    }
                 }
             }
             if (!user) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TinyAction("👍", p, onClick = { onLike(message) }, active = message.feedback == 1)
-                    TinyAction("👎", p, onClick = { onDislike(message) }, active = message.feedback == -1)
-                    TinyAction("🌐", p, onClick = { onTranslate(message.text) })
-                    TinyAction("🔊", p, onClick = { onSpeak(message.text) })
+                Row(Modifier.padding(start = 4.dp, top = 2.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CompactAction("نسخ", palette, Icons.Default.ContentCopy) { onCopy(message.text) }
+                    CompactAction(if (message.feedback == 1) "أعجبني ✓" else "إعجاب", palette, Icons.Default.ThumbUp) { onLike(message) }
+                    CompactAction(if (message.feedback == -1) "لم يعجبني ✓" else "تقييم", palette, Icons.Default.ThumbDown) { onDislike(message) }
+                    CompactAction("ترجمة", palette, Icons.Default.Translate) { onTranslate(message.text) }
+                    CompactAction("استماع", palette, Icons.Default.VolumeUp) { onSpeak(message.text) }
+                }
+            }
+        }
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("حذف الرسالة؟") },
+            text = { Text("سيتم حذف هذه الرسالة من المحادثة الحالية.") },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete(message) }) { Text("حذف") } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("إلغاء") } }
+        )
+    }
+}
+
+private fun bubbleTintColor(id: String, palette: SidraPalette, user: Boolean): Color = when (id) {
+    "violet" -> Color(0xFF7650C8)
+    "blue" -> Color(0xFF2864B8)
+    "green" -> Color(0xFF237B5A)
+    "gold" -> Color(0xFF8A6732)
+    "rose" -> Color(0xFF9B426B)
+    "cyan" -> Color(0xFF176F83)
+    "slate" -> Color(0xFF4A5568)
+    else -> if (user) palette.userBubbleEnd else palette.botBubble
+}
+
+private fun bubbleBrush(user: Boolean, style: String, palette: SidraPalette, tint: String = "default"): Brush {
+    val base = bubbleTintColor(tint, palette, user)
+    return when {
+        style == "gradient" && user -> Brush.linearGradient(listOf(if (tint == "default") palette.userBubbleStart else base.copy(alpha = .88f), base))
+        style == "gradient" && !user -> Brush.linearGradient(listOf(base, palette.surface2))
+        style == "classic" && user -> Brush.linearGradient(listOf(base, base))
+        style == "classic" && !user -> Brush.linearGradient(listOf(base, base))
+        style == "minimal" && user -> Brush.linearGradient(listOf(base.copy(alpha = .16f), base.copy(alpha = .16f)))
+        style == "minimal" && !user -> Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+        else -> Brush.linearGradient(listOf(base.copy(alpha = .20f), base.copy(alpha = .20f)))
+    }
+}
+
+@Composable
+private fun CompactAction(label: String, palette: SidraPalette, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
+    TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp), modifier = Modifier.height(28.dp)) {
+        Icon(icon, null, tint = palette.dim, modifier = Modifier.size(12.dp))
+        Spacer(Modifier.width(3.dp))
+        Text(label, color = palette.dim, fontSize = 9.sp)
+    }
+}
+
+@Composable
+private fun StreamingBubble(text: String, settings: UserSettings, palette: SidraPalette, onCopy: (String) -> Unit) {
+    val style = settings.assistantMessageStyle
+    val shape = RoundedCornerShape(if (style == "minimal") 14.dp else settings.bubbleRadius.dp)
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
+        Column(Modifier.widthIn(max = 340.dp)
+            .then(if (style == "outline") Modifier.border(1.dp, palette.dim, shape) else Modifier)
+            .shadow(if (style == "minimal") 0.dp else 1.dp, shape).clip(shape)
+            .background(bubbleBrush(false, style, palette, settings.assistantBubbleTint), shape).padding(horizontal = 14.dp, vertical = 11.dp)) {
+            if (text.isEmpty()) Text("▍", color = palette.primary, fontSize = 16.sp)
+            else MarkdownBody(text, settings, palette)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("سدرة · تكتب الرد", Modifier.padding(start = 7.dp, top = 3.dp), color = palette.muted, fontSize = 10.sp)
+            if (text.isNotBlank()) TextButton(onClick = { onCopy(text) }, contentPadding = PaddingValues(4.dp)) { Text("نسخ", fontSize = 9.sp) }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownBody(text: String, settings: UserSettings, palette: SidraPalette) {
+    val blocks = text.split("```")
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        blocks.forEachIndexed { index, block ->
+            if (index % 2 == 1) {
+                Surface(color = palette.background.copy(alpha = .75f), shape = RoundedCornerShape(9.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text(block.trim(), Modifier.padding(10.dp), color = palette.text, fontSize = (settings.fontSize - 1).sp, fontFamily = FontFamily.Monospace, lineHeight = (settings.fontSize * 1.4f).sp)
+                }
+            } else {
+                block.lines().forEach { line ->
+                    val clean = line.trimEnd()
+                    if (clean.isBlank()) Spacer(Modifier.height(2.dp))
+                    else {
+                        val isHeading = clean.startsWith("#")
+                        val isBullet = clean.startsWith("- ") || clean.startsWith("* ")
+                        val shown = when {
+                            clean.startsWith("### ") -> clean.removePrefix("### ")
+                            clean.startsWith("## ") -> clean.removePrefix("## ")
+                            clean.startsWith("# ") -> clean.removePrefix("# ")
+                            isBullet -> "•  ${clean.drop(2)}"
+                            clean.startsWith("> ") -> "❝ ${clean.drop(2)}"
+                            else -> clean
+                        }
+                        Text(
+                            inlineMarkdown(shown), color = if (isHeading) palette.primary else palette.text,
+                            fontSize = if (isHeading) (settings.fontSize + 1).sp else settings.fontSize.sp,
+                            fontWeight = if (isHeading) FontWeight.Bold else FontWeight.Normal,
+                            lineHeight = (settings.fontSize * settings.lineHeight).sp,
+                            fontFamily = nativeFont(settings.font)
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-@Composable
-private fun TinyAction(label: String, p: SidraPalette, onClick: () -> Unit, active: Boolean = false) {
-    Surface(
-        modifier = Modifier.size(30.dp).clickable(onClick = onClick),
-        color = if (active) p.primary.copy(alpha = .2f) else p.surface.copy(alpha = .35f),
-        shape = CircleShape
-    ) {
-        Box(contentAlignment = Alignment.Center) { Text(label, fontSize = 12.sp) }
+private fun inlineMarkdown(source: String): AnnotatedString {
+    val pattern = Regex("(\\*\\*.+?\\*\\*|`.+?`|\\*.+?\\*)")
+    return buildAnnotatedString {
+        var current = 0
+        pattern.findAll(source).forEach { match ->
+            append(source.substring(current, match.range.first))
+            val token = match.value
+            when {
+                token.startsWith("**") -> { pushStyle(SpanStyle(fontWeight = FontWeight.Bold)); append(token.removePrefix("**").removeSuffix("**")); pop() }
+                token.startsWith("`") -> { pushStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = Color(0x223F8BE8))); append(token.removePrefix("`").removeSuffix("`")); pop() }
+                else -> { pushStyle(SpanStyle(fontWeight = FontWeight.Medium)); append(token.removePrefix("*").removeSuffix("*")); pop() }
+            }
+            current = match.range.last + 1
+        }
+        append(source.substring(current))
     }
 }
 
 @Composable
-private fun Composer(input: String, onInput: (String) -> Unit, palette: SidraPalette, onSend: () -> Unit, onEmoji: () -> Unit, onMic: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().background(palette.panel).padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
-        verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Row(
-            Modifier.weight(1f).clip(RoundedCornerShape(24.dp)).background(palette.surface)
-                .border(1.dp, palette.text.copy(alpha = .07f), RoundedCornerShape(24.dp)).padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
-            BasicTextField(
-                value = input, onValueChange = onInput,
-                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 36.dp).padding(horizontal = 5.dp, vertical = 8.dp),
-                textStyle = androidx.compose.ui.text.TextStyle(color = palette.text, fontSize = 15.sp, lineHeight = 21.sp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (input.isNotBlank()) onSend() }),
-                decorationBox = { inner ->
-                    Box {
-                        if (input.isEmpty()) Text("اكتب رسالتك...", color = palette.muted, fontSize = 14.sp)
-                        inner()
-                    }
-                }
-            )
-            IconButton(onClick = onEmoji, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.EmojiEmotions, null, tint = palette.dim, modifier = Modifier.size(18.dp)) }
-            IconButton(onClick = onMic, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.Mic, null, tint = palette.dim, modifier = Modifier.size(18.dp)) }
+private fun Composer(
+    input: String,
+    onInput: (String) -> Unit,
+    selectedImage: android.net.Uri?,
+    onRemoveImage: () -> Unit,
+    replyingTo: ChatMessage?,
+    onClearReply: () -> Unit,
+    palette: SidraPalette,
+    canSend: Boolean,
+    isGenerating: Boolean,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+    onAttach: () -> Unit,
+    onAttachFile: () -> Unit,
+    onEmoji: () -> Unit,
+    onMic: () -> Unit
+) {
+    Column(Modifier.fillMaxWidth().background(palette.panel).padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 8.dp)) {
+        if (replyingTo != null) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(palette.surface).padding(horizontal = 9.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Reply, null, tint = palette.primary, modifier = Modifier.size(15.dp))
+                Text("الرد على: ${replyingTo.text.take(65)}", Modifier.weight(1f), color = palette.dim, fontSize = 10.sp, maxLines = 1)
+                IconButton(onClick = onClearReply, modifier = Modifier.size(24.dp)) { Icon(Icons.Default.Close, null, tint = palette.dim, modifier = Modifier.size(14.dp)) }
+            }
+            Spacer(Modifier.height(5.dp))
         }
-        Box(
-            Modifier.size(44.dp).clip(CircleShape)
-                .background(Brush.linearGradient(listOf(palette.secondary, palette.primary)))
-                .clickable(enabled = input.isNotBlank(), onClick = onSend),
-            contentAlignment = Alignment.Center
-        ) { Icon(Icons.Default.Send, null, tint = androidx.compose.ui.graphics.Color.White) }
+        if (selectedImage != null) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                AsyncImage(selectedImage, null, modifier = Modifier.size(46.dp).clip(RoundedCornerShape(9.dp)))
+                Text("صورة مرفقة · سيتم تحليلها عبر مزود الذكاء الاصطناعي", Modifier.weight(1f).padding(horizontal = 8.dp), color = palette.dim, fontSize = 10.sp)
+                IconButton(onClick = onRemoveImage) { Icon(Icons.Default.Close, null, tint = palette.dim) }
+            }
+        }
+        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.weight(1f).clip(RoundedCornerShape(23.dp)).background(palette.surface)
+                    .border(1.dp, palette.text.copy(alpha = .07f), RoundedCornerShape(23.dp)).padding(horizontal = 5.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                IconButton(onClick = onAttach, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.AddPhotoAlternate, null, tint = palette.dim, modifier = Modifier.size(19.dp)) }
+                IconButton(onClick = onAttachFile, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.AttachFile, null, tint = palette.dim, modifier = Modifier.size(17.dp)) }
+                BasicTextField(
+                    value = input, onValueChange = onInput,
+                    modifier = Modifier.weight(1f).heightIn(min = 36.dp, max = 128.dp).padding(horizontal = 4.dp, vertical = 8.dp),
+                    textStyle = androidx.compose.ui.text.TextStyle(color = palette.text, fontSize = 14.sp, lineHeight = 20.sp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { if (canSend && (input.isNotBlank() || selectedImage != null)) onSend() }),
+                    decorationBox = { inner -> Box { if (input.isEmpty()) Text("اكتب رسالتك...", color = palette.muted, fontSize = 13.sp); inner() } }
+                )
+                IconButton(onClick = onEmoji, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.EmojiEmotions, null, tint = palette.dim, modifier = Modifier.size(18.dp)) }
+                IconButton(onClick = onMic, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.Mic, null, tint = palette.dim, modifier = Modifier.size(18.dp)) }
+            }
+            if (isGenerating) {
+                FilledIconButton(onClick = onStop, modifier = Modifier.size(44.dp), colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.danger)) {
+                    Icon(Icons.Default.Stop, null, tint = Color.White)
+                }
+            } else {
+                FilledIconButton(
+                    onClick = onSend,
+                    enabled = canSend && (input.isNotBlank() || selectedImage != null),
+                    modifier = Modifier.size(44.dp),
+                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.primary, disabledContainerColor = palette.surface2)
+                ) { Icon(Icons.Default.Send, null, tint = Color.White) }
+            }
+        }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsSheet(
-    settings: UserSettings, palette: SidraPalette, stats: com.sidra.fox.data.SidraStats,
-    onClose: () -> Unit, onTheme: (String) -> Unit, onFont: (String) -> Unit,
-    onFontSize: (Int) -> Unit, onBubble: (Int) -> Unit, onWeather: (String) -> Unit,
-    onAccent: (String) -> Unit, onMessageStyle: (String) -> Unit, onReverse: () -> Unit, onClearChat: () -> Unit,
-    onClearMemory: () -> Unit, onImport: () -> Unit, onImportBackup: () -> Unit,
-    onExportBackup: () -> Unit, onGame: (String) -> Unit
+    state: SidraState,
+    palette: SidraPalette,
+    onClose: () -> Unit,
+    onTheme: (String) -> Unit,
+    onFont: (String) -> Unit,
+    onFontSize: (Int) -> Unit,
+    onLineHeight: (Float) -> Unit,
+    onBubble: (Int) -> Unit,
+    onWeather: (String) -> Unit,
+    onAccent: (String) -> Unit,
+    onUserMessageStyle: (String) -> Unit,
+    onAssistantMessageStyle: (String) -> Unit,
+    onUserBubbleTint: (String) -> Unit,
+    onAssistantBubbleTint: (String) -> Unit,
+    onDensity: (String) -> Unit,
+    onStreamSpeed: (Float) -> Unit,
+    onVoiceSpeed: (Float) -> Unit,
+    onReduceMotion: (Boolean) -> Unit,
+    onWallpaper: (String) -> Unit,
+    onReverse: () -> Unit,
+    onClearChat: () -> Unit,
+    onClearMemory: () -> Unit,
+    onImport: () -> Unit,
+    onImportBackup: () -> Unit,
+    onExportBackup: () -> Unit,
+    onExportText: () -> Unit,
+    onExportPdf: () -> Unit,
+    onGame: (String) -> Unit,
+    onSaveAi: (String, String, String) -> Unit,
+    onTestAi: (String, String, String) -> Unit,
+    onClearApiKey: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onClose, containerColor = palette.surface, contentColor = palette.text) {
-        LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    var baseUrl by remember(state.aiSettings.baseUrl) { mutableStateOf(state.aiSettings.baseUrl) }
+    var model by remember(state.aiSettings.model) { mutableStateOf(state.aiSettings.model) }
+    var apiKey by remember { mutableStateOf("") }
+    ModalBottomSheet(onDismissRequest = onClose, containerColor = palette.surface, contentColor = palette.text, dragHandle = { BottomSheetDefaults.DragHandle(color = palette.dim) }) {
+        LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 17.dp), verticalArrangement = Arrangement.spacedBy(9.dp), contentPadding = PaddingValues(bottom = 32.dp)) {
             item {
-                Text("Sidra Fox · الإعدادات", color = palette.primary, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
-                Text("المظهر والتخصيص والذاكرة والأدوات", color = palette.dim, fontSize = 12.sp)
+                Text("Sidra Fox · مركز التحكم", color = palette.primary, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                Text("المظهر، المحادثات، الذكاء الاصطناعي، والبيانات", color = palette.dim, fontSize = 11.sp)
             }
-            item { SectionTitle("المظهر والثيمات", palette) }
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    themes.chunked(2).forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            row.forEach { (id, name) ->
-                                val t = palettes.getValue(id)
-                                Surface(
-                                    Modifier.weight(1f).height(56.dp).clickable { onTheme(id) },
-                                    color = t.background, shape = RoundedCornerShape(14.dp),
-                                    border = if (settings.theme == id) androidx.compose.foundation.BorderStroke(2.dp, palette.primary) else null
-                                ) {
-                                    Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Box(Modifier.size(12.dp).clip(CircleShape).background(t.primary))
-                                        Spacer(Modifier.width(8.dp)); Text(name, color = t.text, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                    }
+                Surface(color = palette.panel, shape = RoundedCornerShape(18.dp), border = BorderStroke(1.dp, palette.dim.copy(alpha = .16f))) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("معاينة مباشرة", color = palette.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            Box(Modifier.clip(RoundedCornerShape(state.settings.bubbleRadius.dp)).background(bubbleBrush(true, state.settings.userMessageStyle, palette, state.settings.userBubbleTint)).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                Text("مرحباً سدرة", color = if (state.settings.userMessageStyle == "classic" || state.settings.userMessageStyle == "gradient") Color.White else palette.text, fontSize = 12.sp)
+                            }
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+                            Box(Modifier.clip(RoundedCornerShape(state.settings.bubbleRadius.dp)).background(bubbleBrush(false, state.settings.assistantMessageStyle, palette, state.settings.assistantBubbleTint)).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                Text("أهلاً بك! كيف أساعدك؟", color = palette.text, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+            item { SectionTitle("الهوية البصرية", palette) }
+            item {
+                themes.chunked(2).forEach { pair ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                        pair.forEach { (id, title) ->
+                            val themePalette = palettes.getValue(id)
+                            Surface(
+                                modifier = Modifier.weight(1f).height(48.dp).clickable { onTheme(id) },
+                                color = themePalette.background, shape = RoundedCornerShape(12.dp),
+                                border = if (state.settings.theme == id) BorderStroke(2.dp, palette.primary) else BorderStroke(1.dp, palette.dim.copy(alpha = .18f))
+                            ) {
+                                Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.size(12.dp).clip(CircleShape).background(themePalette.primary))
+                                    Spacer(Modifier.width(7.dp)); Text(title, color = themePalette.text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
                     }
                 }
             }
-            item { SectionTitle("الخط والحجم", palette) }
+            item { SectionTitle("شكل الرسائل", palette) }
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("cairo", "tajawal", "almarai", "amiri", "reemkufi", "plexar", "notokufi", "jetbrains").forEach { id ->
-                        FilterChip(selected = settings.font == id, onClick = { onFont(id) }, label = { Text(id, fontSize = 10.sp) })
-                    }
-                }
+                Text("فقاعة رسائلك", color = palette.dim, fontSize = 11.sp)
+                ChoiceChips(listOf("classic" to "كلاسيكي", "minimal" to "بسيط", "outline" to "محدد", "gradient" to "متدرج"), state.settings.userMessageStyle, onUserMessageStyle)
+                Spacer(Modifier.height(6.dp))
+                Text("فقاعة ردود سدرة", color = palette.dim, fontSize = 11.sp)
+                ChoiceChips(listOf("classic" to "كلاسيكي", "minimal" to "بسيط", "outline" to "محدد", "gradient" to "متدرج"), state.settings.assistantMessageStyle, onAssistantMessageStyle)
+                Spacer(Modifier.height(6.dp))
+                Text("لون فقاعاتك", color = palette.dim, fontSize = 11.sp)
+                ChoiceChips(listOf("default" to "حسب السمة", "violet" to "بنفسجي", "blue" to "أزرق", "green" to "أخضر", "gold" to "ذهبي", "rose" to "وردي", "cyan" to "سماوي", "slate" to "رمادي"), state.settings.userBubbleTint, onUserBubbleTint)
+                Spacer(Modifier.height(6.dp))
+                Text("لون ردود سدرة", color = palette.dim, fontSize = 11.sp)
+                ChoiceChips(listOf("default" to "حسب السمة", "violet" to "بنفسجي", "blue" to "أزرق", "green" to "أخضر", "gold" to "ذهبي", "rose" to "وردي", "cyan" to "سماوي", "slate" to "رمادي"), state.settings.assistantBubbleTint, onAssistantBubbleTint)
+                Spacer(Modifier.height(7.dp))
+                ChoiceChips(listOf("compact" to "مضغوط", "balanced" to "متوازن", "spacious" to "واسع"), state.settings.density, onDensity)
+                Spacer(Modifier.height(7.dp))
+                Text("حجم الخط: ${state.settings.fontSize}", color = palette.dim, fontSize = 12.sp)
+                Slider(value = state.settings.fontSize.toFloat(), onValueChange = { onFontSize(it.roundToInt()) }, valueRange = 12f..24f, steps = 11)
+                Text("استدارة الفقاعة: ${state.settings.bubbleRadius}dp", color = palette.dim, fontSize = 12.sp)
+                Slider(value = state.settings.bubbleRadius.toFloat(), onValueChange = { onBubble(it.roundToInt()) }, valueRange = 8f..32f, steps = 11)
+                Text("ارتفاع السطر: ${"%.2f".format(Locale.US, state.settings.lineHeight)}×", color = palette.dim, fontSize = 12.sp)
+                Slider(value = state.settings.lineHeight, onValueChange = onLineHeight, valueRange = 1.2f..2f)
+                Text("الخط", color = palette.dim, fontSize = 12.sp)
+                ChoiceChips(listOf("cairo" to "افتراضي", "serif" to "سيريف", "sans" to "بلا زوائد", "jetbrains" to "أحادي"), state.settings.font, onFont)
             }
+            item { SectionTitle("الألوان والخلفية", palette) }
             item {
-                Text("حجم النص: ${settings.fontSize}sp", color = palette.dim)
-                Slider(value = settings.fontSize.toFloat(), onValueChange = { onFontSize(it.roundToInt()) }, valueRange = 12f..22f)
-                Text("استدارة الفقاعات: ${settings.bubbleRadius}dp", color = palette.dim)
-                Slider(value = settings.bubbleRadius.toFloat(), onValueChange = { onBubble(it.roundToInt()) }, valueRange = 8f..30f)
-                Text("تباعد الأسطر: ${settings.lineHeight}", color = palette.dim)
-            }
-            item { SectionTitle("الألوان المميزة", palette) }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     listOf("default", "violet", "pink", "blue", "green", "gold", "cyan").forEach { id ->
-                        val color = when (id) {
-                            "pink" -> androidx.compose.ui.graphics.Color(0xFFFF6BB0)
-                            "blue" -> androidx.compose.ui.graphics.Color(0xFF4D7CFF)
-                            "green" -> androidx.compose.ui.graphics.Color(0xFF3FB87A)
-                            "gold" -> androidx.compose.ui.graphics.Color(0xFFD4A574)
-                            "cyan" -> androidx.compose.ui.graphics.Color(0xFF22D3EE)
-                            "violet" -> androidx.compose.ui.graphics.Color(0xFFB06BFF)
-                            else -> palette.primary
-                        }
-                        Box(Modifier.size(34.dp).clip(CircleShape).background(color).clickable { onAccent(id) }
-                            .border(if (settings.accent == id) 3.dp else 0.dp, palette.text, CircleShape))
+                        val color = when (id) { "pink" -> Color(0xFFFF6BB0); "blue" -> Color(0xFF4D7CFF); "green" -> Color(0xFF3FB87A); "gold" -> Color(0xFFD4A574); "cyan" -> Color(0xFF22D3EE); "violet" -> Color(0xFFB06BFF); else -> palette.primary }
+                        Box(Modifier.size(29.dp).clip(CircleShape).background(color).border(if (state.settings.accent == id) 3.dp else 0.dp, palette.text, CircleShape).clickable { onAccent(id) })
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                ChoiceChips(listOf("plain" to "سادة", "dots" to "نقاط", "grid" to "شبكة"), state.settings.wallpaper, onWallpaper)
+                Spacer(Modifier.height(6.dp))
+                ChoiceChips(listOf("none" to "بدون", "rain" to "مطر", "snow" to "ثلج", "stars" to "نجوم", "leaves" to "أوراق"), state.settings.weather, onWeather)
             }
-            item { SectionTitle("تنسيق الرسائل", palette) }
+            item { SectionTitle("الحركة والصوت", palette) }
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("classic" to "كلاسيكي", "minimal" to "بسيط", "outline" to "محدد", "gradient" to "متدرج").forEach { (id, label) ->
-                        FilterChip(selected = settings.messageStyle == id, onClick = { onMessageStyle(id) }, label = { Text(label) })
-                    }
-                }
+                Text("سرعة ظهور الرد: ${"%.1f".format(Locale.US, state.settings.streamSpeed)}×", color = palette.dim, fontSize = 12.sp)
+                Slider(value = state.settings.streamSpeed, onValueChange = onStreamSpeed, valueRange = .5f..2f)
+                Text("سرعة القراءة الصوتية: ${"%.1f".format(Locale.US, state.settings.voiceSpeed)}×", color = palette.dim, fontSize = 12.sp)
+                Slider(value = state.settings.voiceSpeed, onValueChange = onVoiceSpeed, valueRange = .7f..1.5f)
+                ToggleSetting("تقليل الحركات والمؤثرات", state.settings.reduceMotion, palette, onReduceMotion)
+                ToggleSetting("عكس جهة الرسائل", state.settings.reverseMessages, palette) { onReverse() }
             }
-            item { SectionTitle("الأجواء", palette) }
+            item { SectionTitle("مزود الذكاء الاصطناعي", palette) }
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("none" to "عادي", "rain" to "مطر", "snow" to "ثلج", "stars" to "نجوم", "leaves" to "أوراق").forEach { (id, label) ->
-                        FilterChip(selected = settings.weather == id, onClick = { onWeather(id) }, label = { Text(label) })
-                    }
+                Text("يعمل التطبيق محلياً دون مفتاح. أضف مزوداً متوافقاً مع واجهة Chat Completions لتفعيل الردود التوليدية وتحليل الصور.", color = palette.dim, fontSize = 11.sp, lineHeight = 17.sp)
+                OutlinedTextField(baseUrl, { baseUrl = it }, modifier = Modifier.fillMaxWidth(), label = { Text("عنوان API الأساسي") }, singleLine = true)
+                OutlinedTextField(model, { model = it }, modifier = Modifier.fillMaxWidth(), label = { Text("اسم النموذج") }, singleLine = true)
+                OutlinedTextField(apiKey, { apiKey = it }, modifier = Modifier.fillMaxWidth(), label = { Text(if (state.aiSettings.apiKeyConfigured) "مفتاح API (اتركه فارغاً للإبقاء على الحالي)" else "مفتاح API") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { onSaveAi(baseUrl, model, apiKey); apiKey = "" }, modifier = Modifier.weight(1f)) { Text("حفظ الإعدادات") }
+                    OutlinedButton(onClick = onClearApiKey, enabled = state.aiSettings.apiKeyConfigured) { Text("حذف المفتاح") }
                 }
-            }
-            item { SectionTitle("عام", palette) }
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("عكس جهة الرسائل", Modifier.weight(1f), color = palette.text)
-                    Switch(settings.reverseMessages, onCheckedChange = { onReverse() })
+                OutlinedButton(onClick = { onTestAi(baseUrl, model, apiKey) }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Wifi, null); Spacer(Modifier.width(6.dp)); Text("اختبار اتصال المزود")
                 }
+                Text(if (state.aiSettings.apiKeyConfigured) "المزود مُهيأ · المفتاح محفوظ مشفراً باستخدام Android Keystore" else "لم يتم إعداد مزود سحابي بعد", color = if (state.aiSettings.apiKeyConfigured) palette.success else palette.warning, fontSize = 10.sp)
             }
             item { SectionTitle("الذاكرة والملفات", palette) }
             item {
-                Text("أزواج الأسئلة والأجوبة: ${stats.knowledgeCount}", color = palette.dim)
-                Button(onClick = onImport, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.UploadFile, null); Spacer(Modifier.width(6.dp)); Text("رفع ملف TXT / PDF") }
-                OutlinedButton(onClick = onClearMemory, modifier = Modifier.fillMaxWidth()) { Text("مسح الذاكرة الحالية") }
+                Text("عدد أزواج الأسئلة والأجوبة: ${state.stats.knowledgeCount}", color = palette.dim, fontSize = 12.sp)
+                Button(onClick = onImport, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.UploadFile, null); Spacer(Modifier.width(6.dp)); Text("استيراد ملف TXT أو PDF") }
+                OutlinedButton(onClick = onClearMemory, modifier = Modifier.fillMaxWidth()) { Text("مسح قاعدة المعرفة المحلية") }
             }
-            item { SectionTitle("أدوات متقدمة", palette) }
+            item { SectionTitle("النسخ الاحتياطي وإدارة البيانات", palette) }
             item {
-                Button(onClick = onExportBackup, modifier = Modifier.fillMaxWidth()) { Text("تصدير نسخة احتياطية") }
+                Button(onClick = onExportBackup, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.SaveAlt, null); Spacer(Modifier.width(6.dp)); Text("تصدير نسخة احتياطية") }
+                Text("تشمل المحادثات والمشاريع والإعدادات وقاعدة المعرفة. ملفات الصور المرفقة لا تُنسخ داخل ملف JSON وتبقى على الجهاز الأصلي.", color = palette.muted, fontSize = 10.sp, lineHeight = 15.sp)
                 OutlinedButton(onClick = onImportBackup, modifier = Modifier.fillMaxWidth()) { Text("استيراد نسخة احتياطية") }
-                OutlinedButton(onClick = onClearChat, modifier = Modifier.fillMaxWidth()) { Text("مسح المحادثة") }
-            }
-            item { SectionTitle("الألعاب", palette) }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(onClick = { onGame("quiz") }) { Text("لعبة الأسئلة") }
-                    Button(onClick = { onGame("challenge") }) { Text("تحدي السرعة") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onExportText, modifier = Modifier.weight(1f)) { Icon(Icons.Default.TextSnippet, null); Spacer(Modifier.width(4.dp)); Text("تصدير TXT") }
+                    OutlinedButton(onClick = onExportPdf, modifier = Modifier.weight(1f)) { Icon(Icons.Default.PictureAsPdf, null); Spacer(Modifier.width(4.dp)); Text("تصدير PDF") }
                 }
+                OutlinedButton(onClick = onClearChat, modifier = Modifier.fillMaxWidth()) { Text("مسح رسائل المحادثة الحالية") }
             }
+            item { SectionTitle("الاختبارات والإحصائيات", palette) }
             item {
-                Text("الإحصائيات", color = palette.primary, fontWeight = FontWeight.Bold)
-                Text("الأسئلة: ${stats.questions}  ·  الإعجابات: ${stats.likes}  ·  عدم الإعجاب: ${stats.dislikes}", color = palette.dim, fontSize = 12.sp)
-                Spacer(Modifier.height(12.dp))
-                Text("المطور: @N5CR4", color = palette.muted, fontSize = 11.sp)
-                Spacer(Modifier.height(24.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { onGame("quiz") }, modifier = Modifier.weight(1f)) { Text("لعبة الأسئلة") }
+                    OutlinedButton(onClick = { onGame("challenge") }, modifier = Modifier.weight(1f)) { Text("تحدي السرعة") }
+                }
+                Text("الأسئلة: ${state.stats.questions}  ·  الإعجابات: ${state.stats.likes}  ·  التقييمات السلبية: ${state.stats.dislikes}", color = palette.dim, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
+                Text("المطور: @N5CR4", color = palette.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 16.dp))
             }
         }
     }
 }
 
 @Composable
+private fun ChoiceChips(options: List<Pair<String, String>>, selected: String, onChoose: (String) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+        options.forEach { (id, label) ->
+            FilterChip(selected = selected == id, onClick = { onChoose(id) }, label = { Text(label, fontSize = 10.sp) })
+        }
+    }
+}
+
+@Composable
+private fun ToggleSetting(label: String, checked: Boolean, palette: SidraPalette, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), color = palette.text, fontSize = 12.sp)
+        Switch(checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun TextEntryDialog(title: String, label: String, value: String, onValueChange: (String) -> Unit, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = { OutlinedTextField(value, onValueChange, label = { Text(label) }, singleLine = true) },
+        confirmButton = { TextButton(onClick = onConfirm, enabled = value.isNotBlank()) { Text("حفظ") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+private fun buildConversationText(title: String, messages: List<ChatMessage>): String = buildString {
+    append("Sidra Fox\n")
+    append(title)
+    append("\n\n")
+    val timeFormat = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault())
+    messages.forEach { message ->
+        append(if (message.sender == "user") "أنت" else "سدرة")
+        append(" · ")
+        append(timeFormat.format(Date(message.timestamp)))
+        append('\n')
+        if (!message.attachmentUri.isNullOrBlank()) append("[صورة مرفقة]\n")
+        append(message.text)
+        if (message.editedAt != null) append("\n(تم التعديل)")
+        append("\n\n")
+    }
+}
+
+@Composable
 private fun nativeFont(id: String): FontFamily = when (id) {
-    "amiri" -> FontFamily.Serif
+    "serif" -> FontFamily.Serif
     "jetbrains" -> FontFamily.Monospace
-    "reemkufi", "notokufi" -> FontFamily.SansSerif
-    "tajawal", "almarai", "plexar", "cairo" -> FontFamily.Default
+    "sans" -> FontFamily.SansSerif
     else -> FontFamily.Default
 }
 
 @Composable
-private fun SectionTitle(title: String, p: SidraPalette) {
-    Text(title, color = p.primary, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.padding(top = 10.dp))
+private fun SectionTitle(title: String, palette: SidraPalette) {
+    Text(title, color = palette.primary, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.padding(top = 10.dp))
 }
 
+@Composable
+private fun WallpaperLayer(wallpaper: String, palette: SidraPalette, modifier: Modifier = Modifier) {
+    if (wallpaper == "plain") return
+    Canvas(modifier) {
+        val tint = palette.primary.copy(alpha = .055f)
+        when (wallpaper) {
+            "dots" -> {
+                val step = 24.dp.toPx()
+                var y = 0f
+                while (y < size.height) {
+                    var x = 0f
+                    while (x < size.width) {
+                        drawCircle(tint, 1.1.dp.toPx(), Offset(x, y))
+                        x += step
+                    }
+                    y += step
+                }
+            }
+            "grid" -> {
+                val step = 32.dp.toPx()
+                var x = 0f
+                while (x < size.width) { drawLine(tint, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx()); x += step }
+                var y = 0f
+                while (y < size.height) { drawLine(tint, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()); y += step }
+            }
+        }
+    }
+}
 
 @Composable
-private fun WeatherLayer(weather: String, p: SidraPalette, modifier: Modifier = Modifier) {
+private fun WeatherLayer(weather: String, palette: SidraPalette, modifier: Modifier = Modifier) {
     if (weather == "none") return
     Canvas(modifier) {
         val tint = when (weather) {
@@ -561,19 +1199,17 @@ private fun WeatherLayer(weather: String, p: SidraPalette, modifier: Modifier = 
             "snow" -> Color(0x99FFFFFF)
             "stars" -> Color(0x99FFD86B)
             "leaves" -> Color(0x99D4A574)
-            else -> p.primary.copy(alpha = .15f)
+            else -> palette.primary.copy(alpha = .15f)
         }
         val count = if (weather == "rain") 70 else 34
         repeat(count) { i ->
-            val x = (i * 73f % size.width)
-            val y = (i * 137f % size.height)
+            val x = i * 73f % size.width
+            val y = i * 137f % size.height
             when (weather) {
                 "rain" -> drawLine(tint, Offset(x, y), Offset(x - 5.dp.toPx(), y + 15.dp.toPx()), 1.dp.toPx(), cap = StrokeCap.Round)
-                "snow" -> drawCircle(tint, if (i % 3 == 0) 2.2.dp.toPx() else 1.3.dp.toPx(), Offset(x, y))
-                "stars" -> drawCircle(tint, 1.5.dp.toPx(), Offset(x, y))
+                "snow", "stars" -> drawCircle(tint, if (i % 3 == 0) 2.dp.toPx() else 1.2.dp.toPx(), Offset(x, y))
                 "leaves" -> drawOval(tint, Offset(x, y), androidx.compose.ui.geometry.Size(4.dp.toPx(), 8.dp.toPx()))
             }
         }
     }
 }
-

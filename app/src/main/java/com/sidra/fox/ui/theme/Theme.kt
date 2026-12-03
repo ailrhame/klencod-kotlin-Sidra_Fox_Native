@@ -8,7 +8,7 @@ import androidx.compose.runtime.Composable
 @Composable
 fun SidraTheme(themeName: String, content: @Composable () -> Unit) {
     val p = palettes[themeName] ?: palettes.getValue("night")
-    val colors = if (themeName == "day" || themeName == "sakura") {
+    val colors = if (themeName == "day" || themeName == "sakura" || themeName == "silver") {
         lightColorScheme(
             primary = p.primary, secondary = p.secondary, background = p.background,
             surface = p.surface, onPrimary = p.background, onBackground = p.text,
