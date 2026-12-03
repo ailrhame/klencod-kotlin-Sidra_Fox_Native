@@ -55,8 +55,8 @@ class AiClient(private val context: Context) {
         while (true) {
             val connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 20_000
-                readTimeout = 60_000
+                connectTimeout = 12_000
+                readTimeout = 25_000
                 instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Authorization", "Bearer $apiKey")

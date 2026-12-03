@@ -35,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -312,7 +313,7 @@ fun SidraApp(vm: SidraViewModel) {
                 }
                 Composer(
                     input = input,
-                    onInput = { input = it; vm.saveDraft(state.selectedConversationId, it) },
+                    onInput = { vm.saveDraft(state.selectedConversationId, it) },
                     selectedImage = selectedImage,
                     onRemoveImage = { selectedImage = null },
                     replyingTo = replyingTo,
@@ -320,8 +321,8 @@ fun SidraApp(vm: SidraViewModel) {
                     palette = palette,
                     canSend = !state.busy && !state.typing && state.streamingReply == null,
                     isGenerating = state.typing || state.streamingReply != null,
-                    onSend = {
-                        if (vm.sendMessage(input, selectedImage, replyingTo?.id)) {
+                    onSend = { messageText ->
+                        if (vm.sendMessage(messageText, selectedImage, replyingTo?.id)) {
                             input = ""; selectedImage = null; replyingTo = null
                         }
                     },
@@ -593,11 +594,19 @@ private fun ChatArea(
     val listState = rememberLazyListState()
     val gap = when (settings.density) { "spacious" -> 18.dp; "balanced" -> 12.dp; else -> 7.dp }
     val latestAssistantId = messages.lastOrNull()?.takeIf { it.sender != "user" }?.id
-    LaunchedEffect(messages.lastOrNull()?.id, streamingReply?.length, typing) {
+    // Animate only when a new message/typing row appears. During streamed text, use
+    // a cheap direct scroll instead of restarting an animated scroll for every chunk.
+    LaunchedEffect(messages.lastOrNull()?.id, typing, streamingReply == null) {
         val lastIndex = messages.size + if (streamingReply != null || typing) 1 else 0
         if (lastIndex > 0) {
             if (settings.reduceMotion) listState.scrollToItem(lastIndex - 1)
             else listState.animateScrollToItem(lastIndex - 1)
+        }
+    }
+    LaunchedEffect(streamingReply?.length) {
+        if (streamingReply != null) {
+            val lastIndex = messages.size
+            if (lastIndex > 0) listState.scrollToItem(lastIndex)
         }
     }
     if (messages.isEmpty() && streamingReply == null && !typing) {
@@ -872,13 +881,15 @@ private fun Composer(
     palette: SidraPalette,
     canSend: Boolean,
     isGenerating: Boolean,
-    onSend: () -> Unit,
+    onSend: (String) -> Unit,
     onStop: () -> Unit,
     onAttach: () -> Unit,
     onAttachFile: () -> Unit,
     onEmoji: () -> Unit,
     onMic: () -> Unit
 ) {
+    var localInput by rememberSaveable { mutableStateOf(input) }
+    LaunchedEffect(input) { if (input != localInput) localInput = input }
     Column(Modifier.fillMaxWidth().background(palette.panel).padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 8.dp)) {
         if (replyingTo != null) {
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(palette.surface).padding(horizontal = 9.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -904,12 +915,12 @@ private fun Composer(
                 IconButton(onClick = onAttach, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.AddPhotoAlternate, null, tint = palette.dim, modifier = Modifier.size(19.dp)) }
                 IconButton(onClick = onAttachFile, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.AttachFile, null, tint = palette.dim, modifier = Modifier.size(17.dp)) }
                 BasicTextField(
-                    value = input, onValueChange = onInput,
+                    value = localInput, onValueChange = { localInput = it; onInput(it) },
                     modifier = Modifier.weight(1f).heightIn(min = 36.dp, max = 128.dp).padding(horizontal = 4.dp, vertical = 8.dp),
                     textStyle = androidx.compose.ui.text.TextStyle(color = palette.text, fontSize = 14.sp, lineHeight = 20.sp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend && (input.isNotBlank() || selectedImage != null)) onSend() }),
-                    decorationBox = { inner -> Box { if (input.isEmpty()) Text("اكتب رسالتك...", color = palette.muted, fontSize = 13.sp); inner() } }
+                    keyboardActions = KeyboardActions(onSend = { if (canSend && (localInput.isNotBlank() || selectedImage != null)) onSend(localInput) }),
+                    decorationBox = { inner -> Box { if (localInput.isEmpty()) Text("اكتب رسالتك...", color = palette.muted, fontSize = 13.sp); inner() } }
                 )
                 IconButton(onClick = onEmoji, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.EmojiEmotions, null, tint = palette.dim, modifier = Modifier.size(18.dp)) }
                 IconButton(onClick = onMic, modifier = Modifier.size(34.dp)) { Icon(Icons.Default.Mic, null, tint = palette.dim, modifier = Modifier.size(18.dp)) }
@@ -920,8 +931,8 @@ private fun Composer(
                 }
             } else {
                 FilledIconButton(
-                    onClick = onSend,
-                    enabled = canSend && (input.isNotBlank() || selectedImage != null),
+                    onClick = { onSend(localInput) },
+                    enabled = canSend && (localInput.isNotBlank() || selectedImage != null),
                     modifier = Modifier.size(44.dp),
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.primary, disabledContainerColor = palette.surface2)
                 ) { Icon(Icons.Default.Send, null, tint = Color.White) }
@@ -1060,7 +1071,14 @@ private fun SettingsSheet(
             }
             item { SectionTitle("مزود الذكاء الاصطناعي", palette) }
             item {
-                Text("يعمل التطبيق محلياً دون مفتاح. أضف مزوداً متوافقاً مع واجهة Chat Completions لتفعيل الردود التوليدية وتحليل الصور.", color = palette.dim, fontSize = 11.sp, lineHeight = 17.sp)
+                Text("تبحث سدرة أولاً في قاعدة المعرفة المحلية، ثم تستخدم Qwen للأسئلة التي لا تجد لها جواباً. يلزم مفتاح API من مزود الخدمة.", color = palette.dim, fontSize = 11.sp, lineHeight = 17.sp)
+                Text("تنبيه: الحصة المجانية محدودة بالمنطقة والمدة وقد تنتهي؛ فعّل Free Quota Only لدى المزود حتى تتوقف الطلبات عند نفادها ولا تتحول تلقائياً إلى مدفوعة.", color = palette.warning, fontSize = 10.sp, lineHeight = 15.sp)
+                OutlinedButton(onClick = {
+                    baseUrl = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+                    model = "qwen3.8-flash"
+                }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(6.dp)); Text("استخدام إعداد Qwen المقترح")
+                }
                 OutlinedTextField(baseUrl, { baseUrl = it }, modifier = Modifier.fillMaxWidth(), label = { Text("عنوان API الأساسي") }, singleLine = true)
                 OutlinedTextField(model, { model = it }, modifier = Modifier.fillMaxWidth(), label = { Text("اسم النموذج") }, singleLine = true)
                 OutlinedTextField(apiKey, { apiKey = it }, modifier = Modifier.fillMaxWidth(), label = { Text(if (state.aiSettings.apiKeyConfigured) "مفتاح API (اتركه فارغاً للإبقاء على الحالي)" else "مفتاح API") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
@@ -1071,7 +1089,7 @@ private fun SettingsSheet(
                 OutlinedButton(onClick = { onTestAi(baseUrl, model, apiKey) }, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.Wifi, null); Spacer(Modifier.width(6.dp)); Text("اختبار اتصال المزود")
                 }
-                Text(if (state.aiSettings.apiKeyConfigured) "المزود مُهيأ · المفتاح محفوظ مشفراً باستخدام Android Keystore" else "لم يتم إعداد مزود سحابي بعد", color = if (state.aiSettings.apiKeyConfigured) palette.success else palette.warning, fontSize = 10.sp)
+                Text(if (state.aiSettings.apiKeyConfigured) "Qwen/المزود مُهيأ · المفتاح محفوظ مشفراً على الجهاز" else "Qwen غير مفعّل بعد · أدخل مفتاح API ثم احفظه", color = if (state.aiSettings.apiKeyConfigured) palette.success else palette.warning, fontSize = 10.sp)
             }
             item { SectionTitle("الذاكرة والملفات", palette) }
             item {

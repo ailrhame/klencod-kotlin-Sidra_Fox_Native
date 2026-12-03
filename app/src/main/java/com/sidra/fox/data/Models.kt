@@ -58,8 +58,8 @@ data class UserSettings(
 )
 
 data class AiSettings(
-    val baseUrl: String = "https://api.openai.com/v1",
-    val model: String = "gpt-4o-mini",
+    val baseUrl: String = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    val model: String = "qwen3.8-flash",
     val apiKeyConfigured: Boolean = false
 )
 

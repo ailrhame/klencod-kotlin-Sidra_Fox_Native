@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import kotlin.math.max
 
@@ -94,7 +95,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
     fun setSearch(value: String) { _state.update { it.copy(searchQuery = value) } }
     fun saveDraft(conversationId: String, value: String) {
         draftJob?.cancel()
-        draftJob = viewModelScope.launch { delay(400); repo.saveDraft(conversationId, value) }
+        draftJob = viewModelScope.launch { delay(900); repo.saveDraft(conversationId, value) }
     }
     fun loadDraft(conversationId: String, onLoaded: (String) -> Unit) {
         viewModelScope.launch { onLoaded(repo.loadDraft(conversationId)) }
@@ -174,7 +175,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(typing = true, busy = true, streamingReply = null) }
                 val startedAt = System.currentTimeMillis()
                 val reply = try {
-                    buildReply(conversationId, text, attachmentUri)
+                    withTimeoutOrNull(28_000) { buildReply(conversationId, text, attachmentUri) } ?: "تأخر رد مزود الذكاء الاصطناعي. تحقق من الاتصال ومفتاح Qwen ثم أعد المحاولة."
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -227,15 +228,13 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun buildReply(conversationId: String, input: String, imageUri: Uri?): String {
-        knowledgeReady.await()
         val norm = repo.normalize(input)
         pendingCorrection?.let { pending ->
             if (pending.startsWith("GAME:")) {
                 val expected = pending.removePrefix("GAME:")
                 pendingCorrection = null
-                return if (repo.normalize(expected) == norm) {
-                    "🎉 إجابة صحيحة! أحسنت."
-                } else "❌ ليست الإجابة المطلوبة. الإجابة الصحيحة: $expected"
+                return if (repo.normalize(expected) == norm) "🎉 إجابة صحيحة! أحسنت."
+                else "❌ ليست الإجابة المطلوبة. الإجابة الصحيحة: $expected"
             }
             if (pending.isNotBlank()) {
                 repo.importText("سؤال: $pending\nجواب: $input", "تصحيح يدوي")
@@ -245,16 +244,14 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
                 return "✅ تم حفظ الإجابة الجديدة في الذاكرة."
             }
         }
-        val ai = repo.aiSettings.first()
-        if (ai.apiKeyConfigured) {
-            val history = repo.messagesForConversation(conversationId).map(::toChatMessage)
-            val key = repo.apiKey() ?: throw IllegalStateException("تعذر فك مفتاح API المحفوظ. أعد إدخاله من الإعدادات.")
-            return aiClient.complete(ai, key, history, input, imageUri)
-        }
-        if (imageUri != null) return "أرفقت صورة، لكن تحليل الصور يحتاج إلى إعداد مزود ذكاء اصطناعي ومفتاح API من الإعدادات."
+
+        // Fast local intents must not wait for the first-run import of the 22k+ knowledge records.
         when {
-            norm in listOf("مرحبا", "اهلا", "السلام عليكم", "هلا") -> return listOf("أهلاً بك! كيف أستطيع مساعدتك؟", "مرحباً! أنا هنا.", "وعليكم السلام ورحمة الله وبركاته.").random()
-            norm.contains("نكت") || norm.contains("اضحكني") -> return listOf("لماذا ذهب الكتاب إلى الطبيب؟ لأنه كان يعاني من مشكلة في الفصول! 📚", "مرة حاسوب دخل مطعم، طلب وجبة سريعة لأنه عنده معالجة كثيرة.").random()
+            norm in listOf("هلو", "هلا", "مرحبا", "اهلا", "اهلين", "السلام عليكم", "سلام") ->
+                return if (norm == "السلام عليكم" || norm == "سلام") "وعليكم السلام ورحمة الله وبركاته! كيف أساعدك؟"
+                else listOf("هلا بيك! شلون أگدر أساعدك؟", "أهلاً! أنا سدرة، تفضل اسألني.", "يا هلا! شنو حاب تعرف؟").random()
+            norm.contains("نكت") || norm.contains("اضحكني") ->
+                return listOf("لماذا ذهب الكتاب إلى الطبيب؟ لأنه كان يعاني من مشكلة في الفصول! 📚", "مرة حاسوب دخل مطعم، طلب وجبة سريعة لأن عنده معالجة كثيرة.").random()
             norm.contains("لغز") -> return "ما الشيء الذي كلما أخذت منه كبر؟ 🤔"
             norm.contains("شعر") || norm.contains("قصيده") -> return "إذا غامرتَ في شرفٍ مرومِ\nفلا تقنعْ بما دونَ النجومِ"
             norm.contains("علمني") || norm.contains("احفظ") || norm.contains("سجل") -> {
@@ -262,12 +259,34 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
                 return "اكتب الإجابة في رسالتك التالية، وسأحفظ السؤال والجواب في الذاكرة."
             }
         }
-        if (knowledge.isEmpty()) { knowledge = repo.allKnowledge(); rebuildKnowledgeIndex() }
-        val match = bestMatch(input)
-        if (match != null) {
-            return match.answer
+
+        val ai = repo.aiSettings.first()
+        if (imageUri != null) {
+            if (!ai.apiKeyConfigured) return "وصلتني الصورة. فعّل Qwen من الإعدادات وأضف مفتاح API حتى أتمكن من تحليلها."
+            val history = repo.messagesForConversation(conversationId).takeLast(12).map(::toChatMessage)
+            val key = repo.apiKey() ?: throw IllegalStateException("تعذر قراءة مفتاح Qwen المحفوظ. أعد إدخاله من الإعدادات.")
+            return aiClient.complete(ai, key, history, input, imageUri)
         }
-        return "لم أجد إجابة مؤكدة في قاعدة المعرفة المحلية. أضف ملفات TXT أو PDF، أو أعد إعداد مزود ذكاء اصطناعي من الإعدادات للحصول على إجابات توليدية."
+
+        // Don't hold the chat hostage while the initial bundled knowledge base is imported.
+        val knowledgeLoaded = knowledgeReady.isCompleted || withTimeoutOrNull(1_500) { knowledgeReady.await(); true } == true
+        if (knowledgeLoaded) {
+            if (knowledge.isEmpty()) {
+                knowledge = withContext(Dispatchers.IO) { repo.allKnowledge() }
+                rebuildKnowledgeIndex()
+            }
+            bestMatch(input)?.let { return it.answer }
+        }
+
+        // Qwen is a fallback only: local quick answers and the built-in Q&A database take priority.
+        if (ai.apiKeyConfigured) {
+            val history = repo.messagesForConversation(conversationId).takeLast(12).map(::toChatMessage)
+            val key = repo.apiKey() ?: throw IllegalStateException("تعذر قراءة مفتاح Qwen المحفوظ. أعد إدخاله من الإعدادات.")
+            return aiClient.complete(ai, key, history, input)
+        }
+
+        if (!knowledgeLoaded) return "قاعدة المعرفة المحلية ما زالت تُجهّز لأول تشغيل. جرّب سؤالك بعد لحظات، أو فعّل Qwen من الإعدادات للحصول على ردود للأسئلة غير الموجودة في الذاكرة."
+        return "لم أجد إجابة مؤكدة في قاعدة المعرفة. يمكنك تفعيل Qwen من الإعدادات ليجيب عن الأسئلة التي لا تغطيها الذاكرة المحلية."
     }
 
     fun regenerateLastReply() {
@@ -288,7 +307,7 @@ class SidraViewModel(app: Application) : AndroidViewModel(app) {
                 if (lastBot != null) repo.deleteMessagesFrom(conversationId, lastBot.id)
                 val started = System.currentTimeMillis()
                 val reply = try {
-                    buildReply(conversationId, lastUser.text, lastUser.attachmentUri?.let(Uri::parse))
+                    withTimeoutOrNull(28_000) { buildReply(conversationId, lastUser.text, lastUser.attachmentUri?.let(Uri::parse)) } ?: "تأخر رد مزود الذكاء الاصطناعي. تحقق من الاتصال ومفتاح Qwen ثم أعد المحاولة."
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {

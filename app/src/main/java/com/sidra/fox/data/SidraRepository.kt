@@ -91,8 +91,8 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
 
     val aiSettings: Flow<AiSettings> = context.sidraStore.data.map { p ->
         AiSettings(
-            baseUrl = p[Keys.aiBaseUrl] ?: "https://api.openai.com/v1",
-            model = p[Keys.aiModel] ?: "gpt-4o-mini",
+            baseUrl = p[Keys.aiBaseUrl] ?: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            model = p[Keys.aiModel] ?: "qwen3.8-flash",
             apiKeyConfigured = !p[Keys.encryptedApiKey].isNullOrBlank() && !p[Keys.apiKeyIv].isNullOrBlank()
         )
     }
@@ -355,8 +355,8 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
                 put("weather", prefs[Keys.weather] ?: "none")
                 put("reverseMessages", prefs[Keys.reverse] ?: false)
                 put("reduceMotion", prefs[Keys.reduceMotion] ?: false)
-                put("aiBaseUrl", prefs[Keys.aiBaseUrl] ?: "https://api.openai.com/v1")
-                put("aiModel", prefs[Keys.aiModel] ?: "gpt-4o-mini")
+                put("aiBaseUrl", prefs[Keys.aiBaseUrl] ?: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+                put("aiModel", prefs[Keys.aiModel] ?: "qwen3.8-flash")
             })
             put("stats", JSONObject().apply {
                 put("questions", prefs[Keys.questions] ?: 0)
@@ -463,8 +463,8 @@ class SidraRepository(private val context: Context, private val dao: SidraDao) {
                 p[Keys.weather] = s.optString("weather", "none")
                 p[Keys.reverse] = s.optBoolean("reverseMessages", false)
                 p[Keys.reduceMotion] = s.optBoolean("reduceMotion", false)
-                p[Keys.aiBaseUrl] = s.optString("aiBaseUrl", "https://api.openai.com/v1")
-                p[Keys.aiModel] = s.optString("aiModel", "gpt-4o-mini")
+                p[Keys.aiBaseUrl] = s.optString("aiBaseUrl", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+                p[Keys.aiModel] = s.optString("aiModel", "qwen3.8-flash")
             }
         }
         root.optJSONObject("stats")?.let { stats ->
